@@ -5,6 +5,13 @@
 enum class SensorState : uint8_t { Ok, Missing, Error, Stale };
 
 struct SensorStatus {
+  SensorStatus(SensorState initialState = SensorState::Missing,
+               const char* initialErrorCode = nullptr,
+               uint64_t initialAgeMs = 0)
+      : state(initialState),
+        errorCode(initialErrorCode),
+        ageMs(initialAgeMs) {}
+
   SensorState state = SensorState::Missing;
   const char* errorCode = nullptr;
   uint64_t ageMs = 0;
