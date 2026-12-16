@@ -14,50 +14,16 @@
 #include <time.h>
 
 #include "Config.h"
+#include "DeviceSettings.h"
+#include "FirmwareInfo.h"
 #include "InfluxUploader.h"
+#include "OtaUpdater.h"
 #include "PersistentQueue.h"
 #include "SessionConfigStore.h"
 #include "TelemetryRecord.h"
 #include "WebInterface.h"
-#include "secrets.h"
-
-#if defined(WIFI_SSID_2) != defined(WIFI_PASSWORD_2)
-#error "WIFI_SSID_2 and WIFI_PASSWORD_2 must be defined together"
-#endif
-#if defined(WIFI_SSID_3) != defined(WIFI_PASSWORD_3)
-#error "WIFI_SSID_3 and WIFI_PASSWORD_3 must be defined together"
-#endif
-#if defined(WIFI_SSID_4) != defined(WIFI_PASSWORD_4)
-#error "WIFI_SSID_4 and WIFI_PASSWORD_4 must be defined together"
-#endif
-#if defined(WIFI_SSID_5) != defined(WIFI_PASSWORD_5)
-#error "WIFI_SSID_5 and WIFI_PASSWORD_5 must be defined together"
-#endif
 
 namespace {
-
-struct WifiCredential {
-  const char* ssid;
-  const char* password;
-};
-
-const WifiCredential WIFI_CREDENTIALS[] = {
-    {WIFI_SSID, WIFI_PASSWORD},
-#if defined(WIFI_SSID_2)
-    {WIFI_SSID_2, WIFI_PASSWORD_2},
-#endif
-#if defined(WIFI_SSID_3)
-    {WIFI_SSID_3, WIFI_PASSWORD_3},
-#endif
-#if defined(WIFI_SSID_4)
-    {WIFI_SSID_4, WIFI_PASSWORD_4},
-#endif
-#if defined(WIFI_SSID_5)
-    {WIFI_SSID_5, WIFI_PASSWORD_5},
-#endif
-};
-constexpr size_t WIFI_CREDENTIAL_COUNT =
-    sizeof(WIFI_CREDENTIALS) / sizeof(WIFI_CREDENTIALS[0]);
 
 void appendInfluxEscapedTag(String& output, const char* value) {
   while (*value != '\0') {
@@ -147,6 +113,13 @@ PersistentQueue telemetryQueue;
 InfluxUploader influxUploader;
 bool influxFailureActive = false;
 WebInterface webInterface;
+DeviceSettings deviceSettings;
+OtaUpdater otaUpdater;
+bool wifiReconnectRequested = false;
+bool setupApActive = false;
+uint32_t wifiOfflineSinceMs = 0;
+uint32_t wifiConnectedSinceMs = 0;
+char setupApSsid[32] = {};
 SessionConfigStore sessionConfigStore;
 bool recipeConfigReady = false;
 
@@ -876,24 +849,16 @@ void initializeDeviceId() {
 }
 
 bool wifiCredentialAvailable(size_t index) {
-  if (index >= WIFI_CREDENTIAL_COUNT) return false;
-  const char* ssid = WIFI_CREDENTIALS[index].ssid;
-  return ssid != nullptr && std::strlen(ssid) > 0 &&
-         std::strncmp(ssid, "YOUR_", 5) != 0;
+  return deviceSettings.wifiAvailable(index);
 }
 
-bool wifiCredentialsAvailable() {
-  for (size_t index = 0; index < WIFI_CREDENTIAL_COUNT; ++index) {
-    if (wifiCredentialAvailable(index)) return true;
-  }
-  return false;
-}
+bool wifiCredentialsAvailable() { return deviceSettings.anyWifiAvailable(); }
 
 bool selectNextWifiCredential() {
+  const size_t count = deviceSettings.wifiSlots();
   const size_t previous = wifiCredentialIndex;
-  for (size_t offset = 1; offset <= WIFI_CREDENTIAL_COUNT; ++offset) {
-    const size_t candidate =
-        (previous + offset) % WIFI_CREDENTIAL_COUNT;
+  for (size_t offset = 1; offset <= count; ++offset) {
+    const size_t candidate = (previous + offset) % count;
     if (wifiCredentialAvailable(candidate)) {
       wifiCredentialIndex = candidate;
       return candidate <= previous;
@@ -904,7 +869,7 @@ bool selectNextWifiCredential() {
 
 void selectFirstAvailableWifiCredential() {
   if (wifiCredentialAvailable(wifiCredentialIndex)) return;
-  for (size_t index = 0; index < WIFI_CREDENTIAL_COUNT; ++index) {
+  for (size_t index = 0; index < deviceSettings.wifiSlots(); ++index) {
     if (wifiCredentialAvailable(index)) {
       wifiCredentialIndex = index;
       return;
@@ -912,17 +877,79 @@ void selectFirstAvailableWifiCredential() {
   }
 }
 
+void ensureWebInterface() {
+  if (webInterface.running()) return;
+  if (!webInterface.begin()) return;
+  emitEvent("status", "WEB_INTERFACE_READY");
+  if (!webInterface.mdnsReady()) {
+    emitEvent("error", "MDNS_START_FAILED");
+  }
+  Serial.print(F("{\"schema\":\"fermentlab.event.v1\",\"type\":\"web_ready\",\"device_id\":\""));
+  Serial.print(deviceId);
+  Serial.print(F("\",\"url\":\"http://"));
+  Serial.print(WiFi.status() == WL_CONNECTED ? WiFi.localIP()
+                                             : WiFi.softAPIP());
+  Serial.print(F("\",\"mdns_url\":\"http://"));
+  Serial.print(Config::WEB_HOSTNAME);
+  Serial.println(F(".local\"}"));
+}
+
+// Setup access point: opened when no network is configured or the configured
+// ones have been unreachable for a while, so the settings page stays
+// reachable from a phone. Closed again once the station is back and nobody
+// is connected to the access point.
+void startSetupAccessPoint() {
+  if (setupApActive) return;
+  snprintf(setupApSsid, sizeof(setupApSsid), "%s-%s",
+           Config::SETUP_AP_SSID_PREFIX,
+           deviceId + std::strlen(deviceId) - 4);
+  WiFi.mode(WIFI_AP_STA);
+  if (WiFi.softAP(setupApSsid, Config::SETUP_AP_PASSWORD)) {
+    setupApActive = true;
+    emitEvent("warning", "SETUP_AP_STARTED");
+    Serial.print(F("{\"schema\":\"fermentlab.event.v1\",\"type\":\"setup_ap\",\"ssid\":\""));
+    Serial.print(setupApSsid);
+    Serial.print(F("\",\"url\":\"http://"));
+    Serial.print(WiFi.softAPIP());
+    Serial.println(F("/settings\"}"));
+  } else {
+    emitEvent("error", "SETUP_AP_FAILED");
+  }
+}
+
+void stopSetupAccessPoint() {
+  if (!setupApActive) return;
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  setupApActive = false;
+  emitEvent("status", "SETUP_AP_STOPPED");
+}
+
 void serviceConnectivity() {
+  const uint32_t now = millis();
+
+  if (wifiReconnectRequested) {
+    wifiReconnectRequested = false;
+    emitEvent("status", "WIFI_RECONFIGURED");
+    WiFi.disconnect();
+    wifiWasConnected = false;
+    wifiAttemptInProgress = false;
+    wifiCredentialIndex = 0;
+    wifiRetryDelayMs = Config::WIFI_RETRY_INITIAL_MS;
+    nextWifiAttemptMs = now;
+    wifiCredentialsWarningEmitted = false;
+  }
+
   if (!wifiCredentialsAvailable()) {
-    webInterface.stop();
     if (!wifiCredentialsWarningEmitted) {
       emitEvent("error", "WIFI_CREDENTIALS_MISSING");
       wifiCredentialsWarningEmitted = true;
     }
+    startSetupAccessPoint();
+    if (setupApActive) ensureWebInterface();
     return;
   }
 
-  const uint32_t now = millis();
   if (WiFi.status() == WL_CONNECTED) {
     if (!wifiWasConnected) {
       emitEvent("status", "WIFI_CONNECTED");
@@ -930,23 +957,13 @@ void serviceConnectivity() {
       wifiAttemptInProgress = false;
       wifiRetryDelayMs = Config::WIFI_RETRY_INITIAL_MS;
       ntpConfigured = false;
+      wifiConnectedSinceMs = now;
     }
-    if (!webInterface.running()) {
-      const bool webReady = webInterface.begin();
-      if (webReady) {
-        emitEvent("status", "WEB_INTERFACE_READY");
-        if (!webInterface.mdnsReady()) {
-          emitEvent("error", "MDNS_START_FAILED");
-        }
-        Serial.print(F("{\"schema\":\"fermentlab.event.v1\",\"type\":\"web_ready\",\"device_id\":\""));
-        Serial.print(deviceId);
-        Serial.print(F("\",\"url\":\"http://"));
-        Serial.print(WiFi.localIP());
-        Serial.print(F("\",\"mdns_url\":\"http://"));
-        Serial.print(Config::WEB_HOSTNAME);
-        Serial.println(F(".local\"}"));
-      }
+    if (setupApActive && WiFi.softAPgetStationNum() == 0 &&
+        now - wifiConnectedSinceMs >= Config::SETUP_AP_CLOSE_AFTER_MS) {
+      stopSetupAccessPoint();
     }
+    ensureWebInterface();
     if (!ntpConfigured) {
       configTzTime(Config::TIMEZONE, Config::NTP_SERVER_1,
                    Config::NTP_SERVER_2);
@@ -965,8 +982,17 @@ void serviceConnectivity() {
     wifiWasConnected = false;
     wifiAttemptInProgress = false;
     nextWifiAttemptMs = now;
+    wifiOfflineSinceMs = now;
   }
-  webInterface.stop();
+  if (!setupApActive &&
+      now - wifiOfflineSinceMs >= Config::SETUP_AP_AFTER_OFFLINE_MS) {
+    startSetupAccessPoint();
+  }
+  if (setupApActive) {
+    ensureWebInterface();
+  } else {
+    webInterface.stop();
+  }
 
   if (wifiAttemptInProgress) {
     if (now - wifiAttemptStartedMs < Config::WIFI_TIMEOUT_MS) {
@@ -987,11 +1013,11 @@ void serviceConnectivity() {
   if (static_cast<int32_t>(now - nextWifiAttemptMs) < 0) {
     return;
   }
-  WiFi.mode(WIFI_STA);
+  WiFi.mode(setupApActive ? WIFI_AP_STA : WIFI_STA);
   WiFi.setHostname(Config::WEB_HOSTNAME);
   selectFirstAvailableWifiCredential();
-  WiFi.begin(WIFI_CREDENTIALS[wifiCredentialIndex].ssid,
-             WIFI_CREDENTIALS[wifiCredentialIndex].password);
+  WiFi.begin(deviceSettings.wifiSsid(wifiCredentialIndex).c_str(),
+             deviceSettings.wifiPassword(wifiCredentialIndex).c_str());
   wifiAttemptInProgress = true;
   wifiAttemptStartedMs = now;
   emitEvent("status", "WIFI_CONNECTING");
@@ -1597,6 +1623,66 @@ void appendJsonString(String& output, const String& value) {
   output += '"';
 }
 
+void appendTimeOrNull(String& json, time_t timestamp) {
+  char iso[40] = {};
+  if (timestamp >= Config::MIN_VALID_EPOCH &&
+      formatLocalTime(timestamp, iso, sizeof(iso))) {
+    appendJsonString(json, String(iso));
+  } else {
+    json += F("null");
+  }
+}
+
+void appendFirmwareJson(String& json) {
+  json += F(",\"firmware_version\":");
+  appendJsonString(json, String(FirmwareInfo::VERSION));
+  json += F(",\"firmware_build\":");
+  appendJsonString(json, String(FirmwareInfo::BUILD));
+  json += F(",\"firmware_install_method\":");
+  appendJsonString(json, otaUpdater.installMethod());
+  json += F(",\"firmware_installed_at\":");
+  appendTimeOrNull(json, otaUpdater.installedAt());
+  json += F(",\"firmware_previous_version\":");
+  if (otaUpdater.previousVersion().length() > 0) {
+    appendJsonString(json, otaUpdater.previousVersion());
+  } else {
+    json += F("null");
+  }
+  json += F(",\"firmware_pending_verify\":");
+  json += otaUpdater.pendingVerify() ? F("true") : F("false");
+  json += F(",\"ota_auto\":");
+  json += deviceSettings.otaAutomatic() && !otaUpdater.developmentBuild()
+              ? F("true")
+              : F("false");
+  json += F(",\"ota_development_build\":");
+  json += otaUpdater.developmentBuild() ? F("true") : F("false");
+  json += F(",\"ota_check_pending\":");
+  json += otaUpdater.manualPending() ? F("true") : F("false");
+  json += F(",\"ota_last_check_at\":");
+  appendTimeOrNull(json, otaUpdater.lastCheckAt());
+  json += F(",\"ota_last_result\":");
+  if (otaUpdater.lastResult().length() > 0) {
+    appendJsonString(json, otaUpdater.lastResult());
+  } else {
+    json += F("null");
+  }
+  json += F(",\"ota_latest_version\":");
+  if (otaUpdater.latestVersion().length() > 0) {
+    appendJsonString(json, otaUpdater.latestVersion());
+  } else {
+    json += F("null");
+  }
+  json += F(",\"wifi_ssid\":");
+  appendJsonString(json, WiFi.status() == WL_CONNECTED ? WiFi.SSID()
+                                                       : String());
+  json += F(",\"setup_ap_active\":");
+  json += setupApActive ? F("true") : F("false");
+  json += F(",\"setup_ap_ssid\":");
+  appendJsonString(json, setupApActive ? String(setupApSsid) : String());
+  json += F(",\"influx_configured\":");
+  json += deviceSettings.anyInfluxConfigured() ? F("true") : F("false");
+}
+
 String webStatusJson() {
   const time_t timestamp = time(nullptr);
   char isoTimestamp[40] = {};
@@ -1658,6 +1744,7 @@ String webStatusJson() {
     json += String(millis() / 1000UL);
     json += F(",\"free_heap_bytes\":");
     json += String(ESP.getFreeHeap());
+    appendFirmwareJson(json);
     json += F("}");
     return json;
   }
@@ -1683,7 +1770,7 @@ String webStatusJson() {
   }
 
   String json;
-  json.reserve(1152);
+  json.reserve(1920);
   json += F("{\"device_id\":\"");
   json += deviceId;
   json += F("\",\"board_profile\":\"");
@@ -1832,8 +1919,26 @@ String webStatusJson() {
   json += recipeConfigReady
               ? jsonFloatValue(sessionConfigStore.draftHydrationPercent(), 1)
               : String("null");
+  appendFirmwareJson(json);
   json += '}';
   return json;
+}
+
+String saveDeviceSettingsFromWeb(const String& body) {
+  bool wifiChanged = false;
+  const String reply = deviceSettings.applyFromJson(body, wifiChanged);
+  if (wifiChanged) {
+    wifiReconnectRequested = true;
+  }
+  return reply;
+}
+
+String requestOtaCheckFromWeb() {
+  otaUpdater.requestCheck();
+  if (sessionActive) {
+    return F("{\"ok\":false,\"message\":\"Sessione attiva: l'aggiornamento si fa solo a sessione ferma.\"}");
+  }
+  return F("{\"ok\":true,\"message\":\"Controllo aggiornamenti avviato.\"}");
 }
 
 String webTestJson() {
@@ -2036,6 +2141,10 @@ void setup() {
   initializeStatusLed();
 
   initializeDeviceId();
+  const bool settingsReady = deviceSettings.begin();
+  emitEvent(settingsReady ? "status" : "error",
+            settingsReady ? "DEVICE_SETTINGS_READY" : "DEVICE_SETTINGS_FAILED");
+  otaUpdater.begin();
   storageReady = mountLittleFsSafely();
   emitEvent(storageReady ? "status" : "error",
             storageReady ? "LITTLEFS_READY" : "LITTLEFS_MOUNT_FAILED");
@@ -2046,7 +2155,7 @@ void setup() {
                                 : "RECIPE_CONFIG_FAILED");
     telemetryQueueReady = telemetryQueue.begin(LittleFS);
     if (telemetryQueueReady) {
-      influxUploader.begin(telemetryQueue);
+      influxUploader.begin(telemetryQueue, deviceSettings);
     }
     emitEvent(telemetryQueueReady ? "status" : "error",
               telemetryQueueReady ? "TELEMETRY_QUEUE_READY"
@@ -2075,11 +2184,20 @@ void setup() {
       []() { return sessionConfigStore.presetsJson(); }, savePresetsFromWeb,
       []() { return sessionConfigStore.draftJson(); }, saveDraftFromWeb,
       []() { return sessionConfigStore.backupJson(); }, importConfigFromWeb);
+  webInterface.configureDevice(
+      []() { return deviceSettings.toPublicJson(); }, saveDeviceSettingsFromWeb,
+      requestOtaCheckFromWeb);
 
   Serial.print(F("{\"schema\":\"fermentlab.event.v1\",\"type\":\"ready\",\"device_id\":\""));
   Serial.print(deviceId);
   Serial.print(F("\",\"board_profile\":\""));
   Serial.print(Config::BOARD_PROFILE);
+  Serial.print(F("\",\"firmware_version\":\""));
+  Serial.print(FirmwareInfo::VERSION);
+  Serial.print(F("\",\"firmware_build\":\""));
+  Serial.print(FirmwareInfo::BUILD);
+  Serial.print(F("\",\"settings_source\":\""));
+  Serial.print(deviceSettings.source());
   Serial.print(F("\",\"sda_gpio\":"));
   Serial.print(Config::SDA_PIN);
   Serial.print(F(",\"scl_gpio\":"));
@@ -2134,6 +2252,17 @@ void loop() {
       influxFailureActive = true;
       emitEvent("error", "INFLUX_CONFIGURATION_MISSING");
     }
+  }
+  if (ntpReadyReported) {
+    otaUpdater.onTimeValid(time(nullptr));
+  }
+  otaUpdater.confirmIfHealthy(webInterface.running());
+  {
+    const bool networkReady = WiFi.status() == WL_CONNECTED &&
+                              time(nullptr) >= Config::MIN_VALID_EPOCH;
+    const bool idle = !sessionActive && !sessionResumeAvailable &&
+                      !webToggleRequested && !panicSafeMode;
+    otaUpdater.service(networkReady, idle, deviceSettings.otaAutomatic());
   }
   updateStatusLed();
   delay(2);

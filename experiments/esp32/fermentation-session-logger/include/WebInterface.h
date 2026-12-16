@@ -29,6 +29,9 @@ class WebInterface {
                         JsonBodyHandler saveDraftHandler,
                         JsonHandler backupHandler,
                         JsonBodyHandler importHandler);
+  void configureDevice(JsonHandler settingsHandler,
+                       JsonBodyHandler saveSettingsHandler,
+                       JsonHandler otaCheckHandler);
   bool begin();
   void stop();
   void tick();
@@ -54,6 +57,9 @@ class WebInterface {
   JsonBodyHandler saveDraftHandler_;
   JsonHandler backupHandler_;
   JsonBodyHandler importHandler_;
+  JsonHandler settingsHandler_;
+  JsonBodyHandler saveSettingsHandler_;
+  JsonHandler otaCheckHandler_;
   bool routesConfigured_ = false;
   bool running_ = false;
   bool mdnsReady_ = false;

@@ -149,6 +149,13 @@ constexpr size_t CONFIG_BACKUP_MAX_BYTES = 64 * 1024;
 
 constexpr uint16_t WEB_SERVER_PORT = 80;
 constexpr char WEB_HOSTNAME[] = "fermentlab";
+
+// Setup access point for the /settings page when no configured network is
+// reachable. WPA2 needs at least 8 characters.
+constexpr char SETUP_AP_SSID_PREFIX[] = "FermentLab-Setup";
+constexpr char SETUP_AP_PASSWORD[] = "fermentlab";
+constexpr uint32_t SETUP_AP_AFTER_OFFLINE_MS = 3UL * 60UL * 1000UL;
+constexpr uint32_t SETUP_AP_CLOSE_AFTER_MS = 60UL * 1000UL;
 constexpr uint32_t WEB_SERVER_RETRY_INTERVAL_MS = 1000;
 
 // Physical distance from the enclosure datum to the inner vessel bottom.

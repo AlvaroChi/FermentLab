@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "Config.h"
+#include "SettingsPage.h"
 
 namespace {
 
@@ -30,13 +31,15 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
     .config-link{grid-column:1/-1;display:block;border:1px solid var(--line);border-radius:14px;padding:14px 18px;text-align:center;color:var(--text);background:#101814;text-decoration:none;font-weight:800}.config-link:hover{border-color:var(--green)}
     .metrics{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-top:16px}.metric{background:#101814;border:1px solid var(--line);border-radius:14px;padding:14px}.metric span{display:block;color:var(--muted);font-size:12px}.metric strong{display:block;font-size:21px;margin-top:4px}
     .notice{min-height:24px;margin-top:12px;color:var(--amber);font-size:14px}.start-blocker{min-height:24px;margin-top:8px;color:var(--amber);font-size:13px}.details{display:grid;grid-template-columns:repeat(2,1fr);gap:8px 20px}.details div{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid var(--line);padding:8px 0}.details span:first-child{color:var(--muted)}
+    .firmware-strip{display:block;margin:-8px 0 14px;color:var(--muted);font-size:13px;text-decoration:none}.firmware-strip b{color:var(--text)}.firmware-strip .warn{color:var(--amber)}
     a.nav{color:var(--text);border:1px solid var(--line);border-radius:12px;padding:9px 12px;text-decoration:none;font-weight:700}.header-actions{display:flex;align-items:center;gap:8px}
     @media(max-width:540px){header,.session{align-items:flex-start;flex-direction:column}.actions,.metrics,.details{grid-template-columns:1fr}.badge{align-self:flex-start}}
   </style>
 </head>
 <body>
 <main>
-  <header><div><div class="eyebrow">ESP32 local control</div><h1>FermentLab</h1></div><div class="header-actions"><a class="nav" href="/config">Impasto e farine</a><div id="connection" class="badge">Connessione...</div></div></header>
+  <header><div><div class="eyebrow">ESP32 local control</div><h1>FermentLab</h1></div><div class="header-actions"><a class="nav" href="/config">Impasto e farine</a><a class="nav" href="/settings">Impostazioni</a><div id="connection" class="badge">Connessione...</div></div></header>
+  <a id="firmwareStrip" class="firmware-strip" href="/settings">Firmware —</a>
   <section class="panel">
     <div class="session">
       <div class="session-head">
@@ -82,7 +85,9 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
   const value=(v,unit,digits=2)=>v==null?'—':Number(v).toFixed(digits)+' '+unit;
   async function api(path,options={}){const{timeoutMs=4500,...fetchOptions}=options;const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),timeoutMs);try{const response=await fetch(path,{cache:'no-store',...fetchOptions,signal:controller.signal});if(!response.ok)throw new Error('HTTP '+response.status);return await response.json()}catch(error){if(error&&error.name==='AbortError')throw new Error('timeout');throw error}finally{clearTimeout(timer)}}
   const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-  function renderStatus(s){state=s;$('connection').textContent='Online';$('connection').className='badge on';$('sessionTitle').textContent=s.session_active?'Sessione attiva':'Sessione ferma';$('sessionId').textContent=s.session_active?s.session_id:'Nessuna sessione attiva';$('toggleButton').textContent=s.session_active?'STOP':'START';$('toggleButton').className=s.session_active?'toggle stop':'toggle';$('time').textContent=s.timestamp||'Ora non sincronizzata';$('device').textContent=s.device_id;$('ip').textContent=s.ip;$('rssi').textContent=s.rssi_dbm+' dBm';$('uptime').textContent=Math.floor(s.uptime_s/60)+' min';$('interval').textContent=s.reading_interval_s+' s';$('measurements').textContent=s.session_measurements;$('nextReading').textContent=s.next_reading_in_s==null?'—':s.next_reading_in_s+' s';$('lastMeasurement').textContent=s.last_measurement_at||'—';$('queue').textContent=s.queue_records+' letture / '+s.queue_segments+' segmenti / '+s.queue_bytes+' B';$('clock').textContent=s.time_valid?'Sincronizzato':'In attesa NTP';$('sensors').textContent=(s.distance_sensor_ready?'VL53 ✓':'VL53 ✕')+' / '+(s.ambient_sensor_ready?'SHT3x ✓':'SHT3x ✕')+' / '+(s.dough_sensor_ready?'DS18B20 ✓':'DS18B20 ✕');$('storage').textContent=(s.storage_ready?'LittleFS ✓':'LittleFS ✕')+' / '+(s.telemetry_queue_ready?'Coda ✓':'Coda ✕');$('i2cBus').textContent=(s.i2c_bus_valid?'OK · ':'BLOCCATO · ')+'SDA '+s.i2c_sda_level+' / SCL '+s.i2c_scl_level+' @ '+Math.round(s.i2c_frequency_hz/1000)+' kHz';$('i2cAddresses').textContent=s.i2c_addresses+' ('+s.i2c_device_count+')';$('draftName').textContent=s.draft_name||'—';$('draftRecipe').textContent=(s.draft_flours||'—')+(s.draft_hydration_pct==null?'':' / '+s.draft_hydration_pct+'%');$('startBlocker').textContent=!s.session_active&&s.start_blocker?('START bloccato: '+s.start_blocker):''}
+  function renderStatus(s){state=s;$('connection').textContent='Online';$('connection').className='badge on';$('sessionTitle').textContent=s.session_active?'Sessione attiva':'Sessione ferma';$('sessionId').textContent=s.session_active?s.session_id:'Nessuna sessione attiva';$('toggleButton').textContent=s.session_active?'STOP':'START';$('toggleButton').className=s.session_active?'toggle stop':'toggle';$('time').textContent=s.timestamp||'Ora non sincronizzata';$('device').textContent=s.device_id;$('ip').textContent=s.ip;$('rssi').textContent=s.rssi_dbm+' dBm';$('uptime').textContent=Math.floor(s.uptime_s/60)+' min';$('interval').textContent=s.reading_interval_s+' s';$('measurements').textContent=s.session_measurements;$('nextReading').textContent=s.next_reading_in_s==null?'—':s.next_reading_in_s+' s';$('lastMeasurement').textContent=s.last_measurement_at||'—';$('queue').textContent=s.queue_records+' letture / '+s.queue_segments+' segmenti / '+s.queue_bytes+' B';$('clock').textContent=s.time_valid?'Sincronizzato':'In attesa NTP';$('sensors').textContent=(s.distance_sensor_ready?'VL53 ✓':'VL53 ✕')+' / '+(s.ambient_sensor_ready?'SHT3x ✓':'SHT3x ✕')+' / '+(s.dough_sensor_ready?'DS18B20 ✓':'DS18B20 ✕');$('storage').textContent=(s.storage_ready?'LittleFS ✓':'LittleFS ✕')+' / '+(s.telemetry_queue_ready?'Coda ✓':'Coda ✕');$('i2cBus').textContent=(s.i2c_bus_valid?'OK · ':'BLOCCATO · ')+'SDA '+s.i2c_sda_level+' / SCL '+s.i2c_scl_level+' @ '+Math.round(s.i2c_frequency_hz/1000)+' kHz';$('i2cAddresses').textContent=s.i2c_addresses+' ('+s.i2c_device_count+')';$('draftName').textContent=s.draft_name||'—';$('draftRecipe').textContent=(s.draft_flours||'—')+(s.draft_hydration_pct==null?'':' / '+s.draft_hydration_pct+'%');$('startBlocker').textContent=!s.session_active&&s.start_blocker?('START bloccato: '+s.start_blocker):'';renderFirmware(s)}
+  function shortDate(v){return v?v.slice(8,10)+'/'+v.slice(5,7)+'/'+v.slice(0,4)+' '+v.slice(11,16):null}
+  function renderFirmware(s){if(!s.firmware_version)return;const how=s.firmware_install_method==='ota'?' via OTA':s.firmware_install_method==='usb'?' via USB':'';const when=shortDate(s.firmware_installed_at);const strip=$('firmwareStrip');strip.innerHTML='';const b=document.createElement('b');b.textContent='Firmware '+s.firmware_version;strip.appendChild(b);strip.appendChild(document.createTextNode(' · aggiornato '+(when||'(data in attesa NTP)')+how));if(s.setup_ap_active){const w=document.createElement('span');w.className='warn';w.textContent=' · Wi-Fi di setup attivo: '+s.setup_ap_ssid;strip.appendChild(w)}}
   function renderTest(t){$('testTime').textContent=t.timestamp||'Timestamp non disponibile';$('doughTemperature').textContent=value(t.dough_temperature_c,'°C');$('doughStatus').textContent=t.dough_status;$('temperature').textContent=value(t.ambient_temperature_c,'°C');$('humidity').textContent=value(t.humidity_pct,'%');const height=value(t.dough_height_mm,'mm',2),raw=t.distance_raw_median_mm==null?'raw —':'raw '+t.distance_raw_median_mm+' mm';$('distance').textContent=height+' ('+raw+')';$('distanceStatus').textContent=t.distance_status}
   async function refresh(){if(actionInProgress){setTimeout(refresh,2500);return}try{renderStatus(await api('/api/status',{timeoutMs:3000}));refreshFailures=0}catch(e){refreshFailures++;if(refreshFailures>=2){$('connection').textContent='Offline';$('connection').className='badge';$('notice').textContent='ESP32 non raggiungibile: '+e.message}}setTimeout(refresh,2500)}
   $('testButton').addEventListener('click',async()=>{const b=$('testButton');b.disabled=true;$('notice').textContent='Acquisizione in corso...';try{renderTest(await api('/api/test',{method:'POST'}));$('notice').textContent='Campione acquisito senza salvataggio.'}catch(e){$('notice').textContent='Test fallito: '+e.message}finally{b.disabled=false}});
@@ -345,6 +350,14 @@ void WebInterface::configureRecipes(JsonHandler floursHandler,
   importHandler_ = std::move(importHandler);
 }
 
+void WebInterface::configureDevice(JsonHandler settingsHandler,
+                                   JsonBodyHandler saveSettingsHandler,
+                                   JsonHandler otaCheckHandler) {
+  settingsHandler_ = std::move(settingsHandler);
+  saveSettingsHandler_ = std::move(saveSettingsHandler);
+  otaCheckHandler_ = std::move(otaCheckHandler);
+}
+
 bool WebInterface::begin() {
   if (running()) {
     return true;
@@ -414,6 +427,16 @@ void WebInterface::configureRoutes() {
     server_.sendHeader("Cache-Control", "no-store");
     server_.send_P(200, "text/html; charset=utf-8", CONFIG_HTML);
   });
+  server_.on("/settings", HTTP_GET, [this]() {
+    server_.sendHeader("Cache-Control", "no-store");
+    server_.send_P(200, "text/html; charset=utf-8", SETTINGS_HTML);
+  });
+  server_.on("/api/settings", HTTP_GET,
+             [this]() { sendJson(settingsHandler_); });
+  server_.on("/api/settings", HTTP_PUT,
+             [this]() { sendJsonBody(saveSettingsHandler_); });
+  server_.on("/api/ota/check", HTTP_POST,
+             [this]() { sendJson(otaCheckHandler_); });
   server_.on("/api/status", HTTP_GET,
              [this]() { sendJson(statusHandler_); });
   server_.on("/api/test", HTTP_POST,

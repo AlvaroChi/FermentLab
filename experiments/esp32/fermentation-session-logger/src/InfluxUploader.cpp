@@ -7,28 +7,8 @@
 #include <cstring>
 
 #include "Config.h"
-#include "secrets.h"
 
 namespace {
-
-#ifndef INFLUX_HOME_WIFI_SSID
-#define INFLUX_HOME_WIFI_SSID WIFI_SSID
-#endif
-
-struct InfluxProfileConfig {
-  const char* name;
-  const char* url;
-  const char* token;
-  const char* org;
-  const char* bucket;
-};
-
-const InfluxProfileConfig NAS_PROFILE = {
-    "NAS", INFLUX_NAS_URL, INFLUX_NAS_TOKEN, INFLUX_NAS_ORG,
-    INFLUX_NAS_BUCKET};
-
-const InfluxProfileConfig PC_PROFILE = {
-    "PC", INFLUX_PC_URL, INFLUX_PC_TOKEN, INFLUX_PC_ORG, INFLUX_PC_BUCKET};
 
 String urlEncode(const char* value) {
   static constexpr char hex[] = "0123456789ABCDEF";
@@ -51,45 +31,21 @@ String urlEncode(const char* value) {
   return encoded;
 }
 
-bool isPlaceholder(const char* value, const char* placeholder) {
-  return value == nullptr || value[0] == '\0' ||
-         std::strcmp(value, placeholder) == 0;
-}
-
-bool tokenPlaceholder(const char* token) {
-  return isPlaceholder(token, "YOUR_INFLUXDB_TOKEN") ||
-         isPlaceholder(token, "YOUR_NAS_INFLUX_TOKEN") ||
-         isPlaceholder(token, "YOUR_PC_INFLUX_TOKEN");
-}
-
-bool profileConfigured(const InfluxProfileConfig& profile) {
-  return !isPlaceholder(profile.url, "http://192.168.x.x:8086") &&
-         !tokenPlaceholder(profile.token) && profile.org != nullptr &&
-         profile.bucket != nullptr && profile.org[0] != '\0' &&
-         profile.bucket[0] != '\0';
-}
-
-bool connectedToHomeSsid() {
-  const String currentSsid = WiFi.SSID();
-  return currentSsid.length() > 0 &&
-         std::strcmp(currentSsid.c_str(), INFLUX_HOME_WIFI_SSID) == 0;
-}
-
-String buildWriteEndpoint(const InfluxProfileConfig& profile) {
+String buildWriteEndpoint(const InfluxProfile& profile) {
   String endpoint(profile.url);
   while (endpoint.endsWith("/")) {
     endpoint.remove(endpoint.length() - 1);
   }
   endpoint += "/api/v2/write?org=";
-  endpoint += urlEncode(profile.org);
+  endpoint += urlEncode(profile.org.c_str());
   endpoint += "&bucket=";
-  endpoint += urlEncode(profile.bucket);
+  endpoint += urlEncode(profile.bucket.c_str());
   endpoint += "&precision=s";
   return endpoint;
 }
 
 int postToProfile(File& segment, size_t bytes,
-                  const InfluxProfileConfig& profile) {
+                  const InfluxProfile& profile) {
   if (!segment.seek(0)) {
     return 0;
   }
@@ -111,8 +67,10 @@ int postToProfile(File& segment, size_t bytes,
 
 }  // namespace
 
-void InfluxUploader::begin(PersistentQueue& queue) {
+void InfluxUploader::begin(PersistentQueue& queue,
+                           const DeviceSettings& settings) {
   queue_ = &queue;
+  settings_ = &settings;
   retryDelayMs_ = Config::INFLUX_RETRY_INITIAL_MS;
 }
 
@@ -121,7 +79,7 @@ void InfluxUploader::forceNextAttempt() {
 }
 
 InfluxUploadEvent InfluxUploader::tick() {
-  if (queue_ == nullptr) {
+  if (queue_ == nullptr || settings_ == nullptr) {
     return InfluxUploadEvent::None;
   }
   if (!configurationAvailable()) {
@@ -152,20 +110,22 @@ InfluxUploadEvent InfluxUploader::tick() {
     return InfluxUploadEvent::Failed;
   }
 
-  const InfluxProfileConfig& selectedProfile =
-      connectedToHomeSsid() ? NAS_PROFILE : PC_PROFILE;
-    const InfluxProfileConfig& alternateProfile =
-      connectedToHomeSsid() ? PC_PROFILE : NAS_PROFILE;
+  const String currentSsid = WiFi.SSID();
+  const bool atHome = currentSsid.length() > 0 &&
+                      currentSsid == settings_->homeSsid();
+  const InfluxProfile& selectedProfile =
+      atHome ? settings_->nas() : settings_->pc();
+  const InfluxProfile& alternateProfile =
+      atHome ? settings_->pc() : settings_->nas();
 
-    lastHttpCode_ = profileConfigured(selectedProfile)
-              ? postToProfile(segment, bytes, selectedProfile)
-              : 0;
-    bool uploadSucceeded =
-      lastHttpCode_ >= 200 && lastHttpCode_ < 300;
-    if (!uploadSucceeded && profileConfigured(alternateProfile)) {
+  lastHttpCode_ = selectedProfile.configured()
+                      ? postToProfile(segment, bytes, selectedProfile)
+                      : 0;
+  bool uploadSucceeded = lastHttpCode_ >= 200 && lastHttpCode_ < 300;
+  if (!uploadSucceeded && alternateProfile.configured()) {
     lastHttpCode_ = postToProfile(segment, bytes, alternateProfile);
     uploadSucceeded = lastHttpCode_ >= 200 && lastHttpCode_ < 300;
-    }
+  }
 
   segment.close();
 
@@ -181,7 +141,7 @@ InfluxUploadEvent InfluxUploader::tick() {
 }
 
 bool InfluxUploader::configurationAvailable() const {
-  return profileConfigured(NAS_PROFILE) || profileConfigured(PC_PROFILE);
+  return settings_ != nullptr && settings_->anyInfluxConfigured();
 }
 
 void InfluxUploader::scheduleFailure(uint32_t now) {

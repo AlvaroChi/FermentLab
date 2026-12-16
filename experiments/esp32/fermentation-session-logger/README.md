@@ -46,27 +46,64 @@ distinguibili le stesse cadenze senza la codifica cromatica.
 
 ## Wi-Fi e InfluxDB
 
-Creare il file locale escluso da Git:
+Reti Wi-Fi (fino a cinque), rete di casa e i due profili InfluxDB (NAS e PC)
+stanno nella NVS della scheda e si modificano dalla pagina
+`http://fermentlab.local/settings`. Password e token si possono solo scrivere:
+la pagina mostra se sono impostati, mai il loro valore. Password o token lasciati
+vuoti restano quelli salvati.
+
+Sulla rete di casa viene usato il profilo NAS; sulle altre reti il profilo PC.
+Se il profilo scelto fallisce viene provato l'altro; se nessuno risponde, le
+misure restano nella coda persistente.
+
+**Primo avvio / Wi-Fi irraggiungibile.** Se non c'e' nessuna rete configurata,
+o nessuna e' raggiungibile da 3 minuti, la scheda apre la rete
+`FermentLab-Setup-XXXX` (password `fermentlab`). Collegarsi col telefono e aprire
+`http://192.168.4.1/settings`. La rete di setup si chiude da sola un minuto dopo
+che la scheda e' tornata sul Wi-Fi configurato, se nessuno vi e' collegato.
+
+**Build locali con `secrets.h`.** Il file e' opzionale e ignorato da Git
+(`Copy-Item include/secrets.example.h include/secrets.h`). Serve solo a
+riempire la NVS al primo avvio di una scheda vuota: se la NVS contiene gia'
+impostazioni, valgono quelle e `secrets.h` viene ignorato. Il firmware delle
+release non contiene alcuna credenziale.
+
+## Aggiornamenti OTA
+
+Il logger si aggiorna da solo dalle GitHub Release di questo repository
+(pubblico, nessun token):
+
+- controlla 2 minuti dopo l'avvio e poi ogni 6 ore, **solo a sessione ferma**
+  e con Wi-Fi e orologio validi;
+- prende la release `logger-vX.Y.Z` piu' recente con il file per la sua scheda
+  (`fermentlab-logger-esp32dev.bin` o `fermentlab-logger-esp32s3zero.bin`),
+  verifica dimensione e SHA-256, la scrive nello slot OTA libero e si riavvia;
+- il nuovo firmware resta "in prova": viene confermato dopo un minuto con
+  l'interfaccia web attiva. Se va in crash o non diventa raggiungibile entro
+  10 minuti, il bootloader torna alla versione precedente.
+
+La pagina principale mostra sempre versione e data dell'ultimo aggiornamento
+(via OTA o via USB). In `/settings` ci sono build, ultima release vista, esito
+dell'ultimo controllo, il pulsante **Controlla aggiornamenti ora** e
+l'interruttore dell'aggiornamento automatico.
+
+Le build locali hanno versione `0.0.0-dev`: l'aggiornamento automatico e'
+sospeso, cosi' una build di sviluppo caricata via USB non viene sostituita.
+Il pulsante manuale funziona comunque.
+
+### Pubblicare una release
+
+Dal sito di GitHub: **Actions → Logger firmware → Run workflow**, scrivere la
+versione (es. `1.2.0`) e avviare. In alternativa da terminale:
 
 ```powershell
-Copy-Item include/secrets.example.h include/secrets.h
+git tag logger-v1.2.0
+git push origin logger-v1.2.0
 ```
 
-Compilare quindi `include/secrets.h` con SSID, password, URL del NAS, token,
-organization e bucket. La configurazione attesa e':
-
-```cpp
-#define INFLUXDB_URL "http://<IP_NAS>:8086"
-#define INFLUXDB_ORG "FermentLab"
-#define INFLUXDB_BUCKET "fermentlab"
-```
-
-Il token non viene stampato nei log. `include/secrets.h` e' ignorato da Git;
-nel repository rimane soltanto `include/secrets.example.h` con placeholder.
-Sulla rete indicata da `INFLUX_HOME_WIFI_SSID` viene usato il profilo NAS;
-sulle altre reti viene usato il profilo PC. Se il profilo selezionato non e'
-raggiungibile, le misure restano nella coda persistente senza tentare endpoint
-appartenenti a un'altra rete.
+La Action compila entrambe le schede, controlla che il firmware stia nello slot
+OTA da 1,25 MB e pubblica la release. Ogni push che tocca il logger viene
+comunque compilato, senza pubblicare.
 
 ## Coda persistente e recupero
 

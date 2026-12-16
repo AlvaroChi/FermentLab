@@ -1,0 +1,157 @@
+name: Logger firmware
+
+# Builds the session logger for both boards on every change, and publishes a
+# GitHub Release that the loggers install by themselves (OTA):
+#   - Actions → "Logger firmware" → Run workflow → version "1.2.0", or
+#   - git tag logger-v1.2.0 && git push origin logger-v1.2.0
+# Release binaries contain no credentials: Wi-Fi and InfluxDB live in the
+# device NVS and are set from the /settings page.
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["logger-v*"]
+    paths:
+      - "experiments/esp32/fermentation-session-logger/**"
+      - ".github/workflows/logger-firmware.yml"
+  pull_request:
+    paths:
+      - "experiments/esp32/fermentation-session-logger/**"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versione da pubblicare (es. 1.2.0). Vuoto = solo build."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: logger-firmware-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PROJECT_DIR: experiments/esp32/fermentation-session-logger
+  APP_PARTITION_BYTES: 1310720  # default.csv: two 1.25 MB OTA slots
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - id: v
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=""
+          if [[ "${GITHUB_REF}" == refs/tags/logger-v* ]]; then
+            version="${GITHUB_REF#refs/tags/logger-v}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            version="${{ github.event.inputs.version }}"
+          fi
+          if [[ -n "$version" && ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Versione non valida '$version': serve X.Y.Z"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release=$([[ -n "$version" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [esp32dev, esp32s3zero]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('experiments/esp32/fermentation-session-logger/platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Build ${{ matrix.env }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -uo pipefail
+          test ! -e "$PROJECT_DIR/include/secrets.h" || { echo "::error::secrets.h nel repo"; exit 1; }
+          if [[ -n "$VERSION" ]]; then
+            build_date="$(date -u +%Y-%m-%dT%H:%MZ)"
+            export PLATFORMIO_BUILD_FLAGS="-DFERMENTLAB_FW_VERSION=\\\"${VERSION}\\\" -DFERMENTLAB_FW_BUILD=\\\"${build_date}\\\""
+          fi
+          pio run -d "$PROJECT_DIR" -e "${{ matrix.env }}" 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          if [[ $status -ne 0 ]]; then
+            # Surface compiler errors as annotations (readable without logs).
+            grep -E "^[^ ]+:[0-9]+:[0-9]+: (fatal )?error:" build.log | head -30 | \
+              while IFS= read -r line; do
+                file="${line%%:*}"; rest="${line#*:}"; ln="${rest%%:*}"
+                msg="${line#*error: }"
+                [[ "$file" == /* ]] || file="$PROJECT_DIR/$file"
+                echo "::error file=${file},line=${ln}::${msg}"
+              done
+            grep -E "undefined reference|collect2|Error [0-9]+" build.log | head -10 | \
+              while IFS= read -r line; do echo "::error::${line}"; done
+            exit $status
+          fi
+
+      - name: Check OTA slot size
+        shell: bash
+        run: |
+          bin="$PROJECT_DIR/.pio/build/${{ matrix.env }}/firmware.bin"
+          size=$(stat -c %s "$bin")
+          pct=$(( size * 100 / APP_PARTITION_BYTES ))
+          echo "::notice::${{ matrix.env }}: firmware ${size} B, ${pct}% dello slot OTA"
+          if (( size > APP_PARTITION_BYTES )); then
+            echo "::error::firmware ${size} B > slot OTA ${APP_PARTITION_BYTES} B"
+            exit 1
+          fi
+          cp "$bin" "fermentlab-logger-${{ matrix.env }}.bin"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fermentlab-logger-${{ matrix.env }}
+          path: fermentlab-logger-${{ matrix.env }}.bin
+          if-no-files-found: error
+
+  release:
+    needs: [version, build]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="logger-v${VERSION}"
+          cd dist
+          sha256sum *.bin > SHA256SUMS.txt
+          gh release create "$tag" *.bin SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Logger ${VERSION}" \
+            --notes "Firmware del session logger per ESP32 (esp32dev) e Waveshare ESP32-S3-Zero. I logger con aggiornamento automatico lo installano da soli a sessione ferma."
+          echo "::notice::Pubblicata $tag"

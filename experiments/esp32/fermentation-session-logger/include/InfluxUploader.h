@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 
+#include "DeviceSettings.h"
 #include "PersistentQueue.h"
 
 enum class InfluxUploadEvent : uint8_t {
@@ -13,7 +14,7 @@ enum class InfluxUploadEvent : uint8_t {
 
 class InfluxUploader {
  public:
-  void begin(PersistentQueue& queue);
+  void begin(PersistentQueue& queue, const DeviceSettings& settings);
   InfluxUploadEvent tick();
   void forceNextAttempt();
   int lastHttpCode() const { return lastHttpCode_; }
@@ -24,6 +25,7 @@ class InfluxUploader {
   void scheduleFailure(uint32_t now);
 
   PersistentQueue* queue_ = nullptr;
+  const DeviceSettings* settings_ = nullptr;
   uint32_t nextAttemptMs_ = 0;
   uint32_t retryDelayMs_ = 0;
   int lastHttpCode_ = 0;
