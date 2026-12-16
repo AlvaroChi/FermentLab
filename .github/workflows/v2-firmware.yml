@@ -1,0 +1,45 @@
+name: V2 firmware
+
+# Compiles the V2 simulator and every hardware test environment.
+# A green build is not a hardware test.
+
+on:
+  push:
+    paths:
+      - "experiments/esp32/fermentation-v2/**"
+      - ".github/workflows/v2-firmware.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [esp32s3zero, hardware_board, hardware_i2c_scan]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.platformio
+          key: pio-v2-${{ runner.os }}-${{ hashFiles('experiments/esp32/fermentation-v2/platformio.ini') }}
+      - run: pip install --upgrade platformio
+      - name: Build ${{ matrix.env }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cd experiments/esp32/fermentation-v2
+          pio run -e "${{ matrix.env }}" 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          if [[ $status -ne 0 ]]; then
+            grep -E "error:|undefined reference" build.log | head -20 | \
+              while IFS= read -r l; do echo "::error::$l"; done
+          fi
+          grep -E "^(src|include)/.*warning" build.log | sort -u | head -20 | \
+            while IFS= read -r l; do echo "::warning::$l"; done
+          exit $status

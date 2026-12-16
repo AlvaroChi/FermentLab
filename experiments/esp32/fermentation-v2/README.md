@@ -43,16 +43,43 @@ pio device monitor -b 115200
 Il formato prodotto è definito in
 [`docs/fermentlab-v2-data-contract.md`](../../../docs/fermentlab-v2-data-contract.md).
 
+## Test hardware al banco
+
+Un ambiente PlatformIO per ogni passo; ognuno compila solo il proprio file in
+`src/tests/` e stampa PASS/FAIL sul monitor seriale (115200). Una build
+riuscita non vale come test hardware.
+
+| Passo | Ambiente | Cosa collegare |
+|---|---|---|
+| T00 | `hardware_board` | solo la S3-Zero via USB |
+| T01 | `hardware_i2c_scan` | un modulo I2C per volta |
+
+```sh
+pio run -e hardware_board -t upload
+pio device monitor
+```
+
+### T00 — scheda da sola
+
+Controlla chip ESP32-S3, flash fisica (>= 4 MB), PSRAM (2 MB sull'S3FH4R2),
+causa dell'ultimo reset, heap, e che GPIO1/2/4/8/9 seguano pull-up e
+pull-down interni (un FAIL = pin in corto o caricato). Poi il LED di bordo
+(GPIO21) cicla ROSSO, VERDE, BLU, BIANCO, spento, con un battito ogni 2 s.
+Il tasto RESET ripete i controlli.
+
 ## Hardware test T01: I2C scanner
 
 Branch: `v2/t01-hardware-tests`. The simulator remains the default environment.
 The scanner is built explicitly with:
 
 ```sh
-pio run -e hardware_i2c_scan
 pio run -e hardware_i2c_scan -t upload
-pio device monitor -b 115200
+pio device monitor
 ```
+
+I pin si cambiano in `platformio.ini` (`FERMENTLAB_I2C_SDA`/`SCL`).
+Nota: lo schema KiCad indica SDA GPIO1 / SCL GPIO2 / OneWire GPIO4; questo
+scanner usa ancora GPIO8/9. Da allineare prima di collegare i moduli.
 
 Initial pin assignment for the ESP32-S3-Zero:
 
