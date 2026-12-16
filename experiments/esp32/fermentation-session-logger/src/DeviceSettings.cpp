@@ -230,7 +230,14 @@ String DeviceSettings::applyFromJson(const String& body, bool& wifiChanged) {
   String newSsid[MAX_WIFI_NETWORKS];
   String newPassword[MAX_WIFI_NETWORKS];
   JsonArrayConst wifi = doc["wifi"].as<JsonArrayConst>();
+  const bool wifiProvided = !wifi.isNull();
   for (size_t i = 0; i < MAX_WIFI_NETWORKS; ++i) {
+    if (!wifiProvided) {
+      // A request without the "wifi" list leaves the networks untouched.
+      newSsid[i] = wifiSsid_[i];
+      newPassword[i] = wifiPassword_[i];
+      continue;
+    }
     JsonObjectConst network =
         i < wifi.size() ? wifi[i].as<JsonObjectConst>() : JsonObjectConst();
     String ssid = network["ssid"] | "";
@@ -290,7 +297,7 @@ String DeviceSettings::applyFromJson(const String& body, bool& wifiChanged) {
     }
   }
 
-  String newHome = doc["home_ssid"] | "";
+  String newHome = doc["home_ssid"] | homeSsid_.c_str();
   newHome.trim();
 
   for (size_t i = 0; i < MAX_WIFI_NETWORKS; ++i) {
