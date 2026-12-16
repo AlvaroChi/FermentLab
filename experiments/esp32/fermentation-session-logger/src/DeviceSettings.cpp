@@ -24,11 +24,13 @@ bool placeholder(const String& value) {
          value.indexOf("192.168.x.x") >= 0;
 }
 
+#if FERMENTLAB_HAS_SECRETS
 String cleanBuildValue(const char* value) {
   String text(value == nullptr ? "" : value);
   text.trim();
   return placeholder(text) ? String() : text;
 }
+#endif
 
 void profileToJson(JsonObject target, const InfluxProfile& profile,
                    bool includeSecret) {

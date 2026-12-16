@@ -157,7 +157,7 @@ void OtaUpdater::begin() {
 }
 
 bool OtaUpdater::developmentBuild() const {
-  return std::strstr(FirmwareInfo::VERSION, "-dev") != nullptr;
+  return String(FirmwareInfo::VERSION).endsWith("-dev");
 }
 
 void OtaUpdater::requestCheck() { manualRequested_ = true; }
