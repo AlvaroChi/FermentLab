@@ -91,6 +91,21 @@ Le build locali hanno versione `0.0.0-dev`: l'aggiornamento automatico e'
 sospeso, cosi' una build di sviluppo caricata via USB non viene sostituita.
 Il pulsante manuale funziona comunque.
 
+### Passaggio una tantum via USB
+
+Il firmware con OTA usa una tabella di partizioni nuova (`partitions_ota.csv`:
+due slot da 1,56 MB e LittleFS da 768 KB, al posto di 2 × 1,25 MB e 1,4 MB) e
+la versione di piattaforma fissata `espressif32 @ 9.0.0`. Il primo caricamento
+va quindi fatto via USB, e cancella LittleFS:
+
+1. a sessione ferma, premere "Invia coda ora" finche' la coda e' a zero;
+2. in `/config` esportare il backup JSON di farine, preset e prossimo impasto;
+3. caricare via USB (`pio run -e esp32s3zero --target upload`);
+4. al primo avvio LittleFS viene riformattato da solo; reimportare il backup.
+
+Le impostazioni Wi-Fi/InfluxDB stanno nella NVS, che non viene toccata. Dal
+caricamento successivo in poi basta pubblicare una release.
+
 ### Pubblicare una release
 
 Dal sito di GitHub: **Actions → Logger firmware → Run workflow**, scrivere la
@@ -102,7 +117,7 @@ git push origin logger-v1.2.0
 ```
 
 La Action compila entrambe le schede, controlla che il firmware stia nello slot
-OTA da 1,25 MB e pubblica la release. Ogni push che tocca il logger viene
+OTA da 1,56 MB e pubblica la release. Ogni push che tocca il logger viene
 comunque compilato, senza pubblicare.
 
 ## Coda persistente e recupero

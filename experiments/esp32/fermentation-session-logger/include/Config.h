@@ -140,6 +140,9 @@ constexpr bool INFLUX_UPLOAD_ENABLED = true;
 
 // Recipe data is changed only from the local configuration page. Each file is
 // replaced atomically so a power loss cannot leave the only copy truncated.
+// LittleFS offset of the default.csv table used before the OTA layout.
+constexpr uint32_t LEGACY_FS_PARTITION_ADDRESS = 0x290000;
+
 constexpr char RECIPE_CONFIG_DIRECTORY[] = "/recipe-config";
 constexpr char FLOURS_FILE[] = "/recipe-config/flours.json";
 constexpr char PRESETS_FILE[] = "/recipe-config/presets.json";

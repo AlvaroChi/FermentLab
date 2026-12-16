@@ -33,7 +33,7 @@ concurrency:
 
 env:
   PROJECT_DIR: experiments/esp32/fermentation-session-logger
-  APP_PARTITION_BYTES: 1310720  # default.csv: two 1.25 MB OTA slots
+  APP_PARTITION_BYTES: 1638400  # partitions_ota.csv: two 1.56 MB OTA slots
 
 jobs:
   version:

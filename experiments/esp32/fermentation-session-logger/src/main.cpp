@@ -6,6 +6,7 @@
 #include <VL53L0X.h>
 #include <WiFi.h>
 #include <Wire.h>
+#include <esp_partition.h>
 #include <esp_system.h>
 
 #include <algorithm>
@@ -443,8 +444,16 @@ void showOneShotReadingLed() {
 bool mountLittleFsSafely() {
   Preferences preferences;
   const bool preferencesReady = preferences.begin("fermentlab", false);
+  // The filesystem counts as initialized only for the partition it was
+  // created on: after a partition table change (OTA layout) the new area is
+  // formatted once. Devices without "fs-addr" used the default table.
+  const esp_partition_t* fsPartition = esp_partition_find_first(
+      ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, nullptr);
+  const uint32_t fsAddress = fsPartition != nullptr ? fsPartition->address : 0;
   const bool previouslyInitialized =
-      preferencesReady && preferences.getBool("fs-ready", false);
+      preferencesReady && preferences.getBool("fs-ready", false) &&
+      preferences.getUInt("fs-addr", Config::LEGACY_FS_PARTITION_ADDRESS) ==
+          fsAddress;
 
   bool mounted = LittleFS.begin(false);
   if (!mounted && preferencesReady && !previouslyInitialized) {
@@ -457,6 +466,7 @@ bool mountLittleFsSafely() {
   }
   if (mounted && preferencesReady) {
     preferences.putBool("fs-ready", true);
+    preferences.putUInt("fs-addr", fsAddress);
   }
   if (preferencesReady) preferences.end();
   return mounted;
