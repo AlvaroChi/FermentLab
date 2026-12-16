@@ -16,14 +16,14 @@ constexpr int LED_PIN = 21;
 constexpr uint32_t EXPECTED_FLASH_BYTES = 4UL * 1024UL * 1024UL;
 constexpr uint32_t EXPECTED_PSRAM_BYTES = 2UL * 1024UL * 1024UL;
 
-// GPIO1/2/4 from the KiCad draft, GPIO8/9 from the first I2C scanner.
+// Pins used by the bench tests (sd_card_test, tca_mux_test, sd_rtc_test).
 struct PinUnderTest {
   int gpio;
   const char* role;
 };
 constexpr PinUnderTest PINS[] = {
-    {1, "I2C SDA (KiCad)"},  {2, "I2C SCL (KiCad)"}, {4, "OneWire (KiCad)"},
-    {8, "I2C SDA (scanner)"}, {9, "I2C SCL (scanner)"},
+    {4, "SD SCK"},  {5, "SD MISO"}, {6, "SD MOSI"},
+    {7, "SD CS"},   {8, "I2C SDA"}, {9, "I2C SCL"},
 };
 
 unsigned passed = 0;

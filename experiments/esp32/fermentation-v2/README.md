@@ -49,10 +49,18 @@ Un ambiente PlatformIO per ogni passo; ognuno compila solo il proprio file in
 `src/tests/` e stampa PASS/FAIL sul monitor seriale (115200). Una build
 riuscita non vale come test hardware.
 
+Cablaggio usato al banco: I2C SDA GPIO8 / SCL GPIO9; microSD SPI SCK 4,
+MISO 5, MOSI 6, CS 7; LED WS2812 di bordo su GPIO21. OneWire (DS18B20) da
+assegnare: GPIO4 non e' piu' libero.
+
 | Passo | Ambiente | Cosa collegare |
 |---|---|---|
 | T00 | `hardware_board` | solo la S3-Zero via USB |
+| — | `hardware_boot_probe` | battito minimo, per problemi di USB/boot |
 | T01 | `hardware_i2c_scan` | un modulo I2C per volta |
+| T02 | `hardware_sd_card` | solo microSD |
+| T03 | `hardware_tca_mux` | solo TCA9548A |
+| T04 | `hardware_sd_rtc` | DS3231 + microSD insieme |
 
 ```sh
 pio run -e hardware_board -t upload
@@ -62,7 +70,7 @@ pio device monitor
 ### T00 — scheda da sola
 
 Controlla chip ESP32-S3, flash fisica (>= 4 MB), PSRAM (2 MB sull'S3FH4R2),
-causa dell'ultimo reset, heap, e che GPIO1/2/4/8/9 seguano pull-up e
+causa dell'ultimo reset, heap, e che GPIO4-9 seguano pull-up e
 pull-down interni (un FAIL = pin in corto o caricato). Poi il LED di bordo
 (GPIO21) cicla ROSSO, VERDE, BLU, BIANCO, spento, con un battito ogni 2 s.
 Il tasto RESET ripete i controlli.
@@ -78,8 +86,8 @@ pio device monitor
 ```
 
 I pin si cambiano in `platformio.ini` (`FERMENTLAB_I2C_SDA`/`SCL`).
-Nota: lo schema KiCad indica SDA GPIO1 / SCL GPIO2 / OneWire GPIO4; questo
-scanner usa ancora GPIO8/9. Da allineare prima di collegare i moduli.
+Nota: la bozza KiCad indica ancora SDA GPIO1 / SCL GPIO2 / OneWire GPIO4;
+i test al banco usano GPIO8/9 per I2C e GPIO4-7 per la microSD.
 
 Initial pin assignment for the ESP32-S3-Zero:
 

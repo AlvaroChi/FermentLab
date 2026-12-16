@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        env: [esp32s3zero, hardware_board, hardware_i2c_scan]
+        env: [esp32s3zero, hardware_board, hardware_boot_probe, hardware_i2c_scan, hardware_sd_card, hardware_tca_mux, hardware_sd_rtc]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
