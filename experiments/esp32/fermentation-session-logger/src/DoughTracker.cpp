@@ -26,11 +26,11 @@ void formatDuration(uint32_t minutes, char* out, size_t size) {
   const unsigned long h = minutes / 60;
   const unsigned long m = minutes % 60;
   if (h == 0) {
-    snprintf(out, size, "%lu min", m);
+    snprintf(out, size, "%lu\u00a0min", m);
   } else if (m == 0) {
-    snprintf(out, size, "%lu h", h);
+    snprintf(out, size, "%lu\u00a0h", h);
   } else {
-    snprintf(out, size, "%lu h %02lu", h, m);
+    snprintf(out, size, "%lu\u00a0h\u00a0%02lu", h, m);
   }
 }
 

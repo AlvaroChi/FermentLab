@@ -1680,7 +1680,7 @@ void loop() {
     const bool networkReady = WiFi.status() == WL_CONNECTED &&
                               time(nullptr) >= Config::MIN_VALID_EPOCH;
     const bool idle = !sessionActive && !sessionResumeAvailable &&
-                      !startRequested && !safeMode;
+                      !startRequested;
     otaUpdater.service(networkReady, idle, deviceSettings.otaAutomatic());
   }
   updateStatusLed();

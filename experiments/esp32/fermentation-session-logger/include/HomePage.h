@@ -78,7 +78,7 @@ footer{margin-top:36px;font-size:15px}footer a{color:var(--dim);margin-right:18p
 
 <section id="pastBox" hidden>
   <h2>Prove fatte</h2>
-  <div class="dim">Toccane una o più per confrontarle.</div>
+  <div class="dim">Toccane una o più per confrontarle. Tratteggio = in frigo.</div>
   <div id="past"></div>
 </section>
 
@@ -101,7 +101,7 @@ async function api(path,method='GET',body){
 const it=n=>String(n).replace('.',',');
 const num=id=>Number($(id).value.trim().replace(',','.')||NaN);
 const pct=n=>(n>0?'+':n<0?'−':'')+Math.abs(Math.round(n))+'%';
-function dur(m){const s=m>=600?60:5;m=Math.round(m/s)*s;const h=Math.floor(m/60),r=m%60;return !h?r+' min':!r?h+' h':h+' h '+String(r).padStart(2,'0')}
+function dur(m){const s=m>=600?60:5;m=Math.round(m/s)*s;const h=Math.floor(m/60),r=m%60;return !h?r+'\u00a0min':!r?h+'\u00a0h':h+'\u00a0h\u00a0'+String(r).padStart(2,'0')}
 const day=id=>new Date(id*1000).toLocaleDateString('it-IT',{day:'numeric',month:'short'});
 const title=t=>t.ricetta.nome||t.ricetta.farina||'Prova del '+day(t.id);
 function details(t){const r=t.ricetta,p=[];if(r.nome&&r.farina)p.push(r.farina);p.push('acqua '+it(r.acqua)+'%');
@@ -118,18 +118,21 @@ function step(id,d){const v=num(id)||0;let n;
 function draw(list){
   const box=$('chart');box.replaceChildren();
   list=list.filter(x=>x.t.curva&&x.t.curva.some(v=>v!==null));if(!list.length)return;
-  const W=520,H=250,L=44,B=26,T=12,R=8,NS='http://www.w3.org/2000/svg';
+  const W=360,H=230,L=30,B=24,T=10,R=6,NS='http://www.w3.org/2000/svg';
   const svg=document.createElementNS(NS,'svg');svg.setAttribute('viewBox','0 0 '+W+' '+H);svg.setAttribute('role','img');svg.setAttribute('aria-label','Crescita nel tempo');
   const add=(n,a,text)=>{const e=document.createElementNS(NS,n);for(const k in a)e.setAttribute(k,a[k]);if(text!=null)e.textContent=text;svg.appendChild(e)};
   let maxT=60,maxG=110;for(const{t}of list){maxT=Math.max(maxT,t.minuti);for(const v of t.curva)if(v>maxG)maxG=v}
   maxG=Math.ceil(maxG*1.05/10)*10;
   const X=m=>L+(W-L-R)*m/maxT,Y=g=>H-B-(H-B-T)*Math.max(0,g)/maxG;
-  for(const p of list[0].t.fasi)if(p.frigo){const x=X(p.da),w=X(p.a)-x;add('rect',{x,y:T,width:w,height:H-B-T,fill:'var(--band)'});if(w>44)add('text',{x:x+7,y:T+17,style:'fill:var(--cold)'},'frigo')}
+  // Una curva: fascia azzurra dov'era in frigo. Piu' curve: tratteggio in frigo.
+  if(list.length===1)for(const p of list[0].t.fasi)if(p.frigo){const x=X(p.da),w=X(p.a)-x;add('rect',{x,y:T,width:w,height:H-B-T,fill:'var(--band)'});if(w>44)add('text',{x:x+7,y:T+17,style:'fill:var(--cold)'},'frigo')}
   for(let g=0;g<=maxG;g+=100){add('line',{x1:L,x2:W-R,y1:Y(g),y2:Y(g),stroke:'var(--line)','stroke-width':g===100?2:1});add('text',{x:L-6,y:Y(g)+4,'text-anchor':'end'},g?'×'+(g/100+1):'0')}
   const h=maxT/60,s=[.5,1,2,3,4,6,12,24].find(x=>h/x<=6)||24;
   for(let k=s;k<=h;k+=s)add('text',{x:X(k*60),y:H-6,'text-anchor':X(k*60)>W-24?'end':'middle'},it(k)+' h');
-  [...list].reverse().forEach(({t,color})=>{let d='',pen=false;t.curva.forEach((v,i)=>{if(v===null){pen=false;return}d+=(pen?'L':'M')+X(Math.min(i*t.passo,t.minuti)).toFixed(1)+' '+Y(v).toFixed(1);pen=true});
-    add('path',{d,fill:'none',stroke:'var('+color+')','stroke-width':3,'stroke-linejoin':'round','stroke-linecap':'round'})});
+  [...list].reverse().forEach(({t,color})=>{
+    const c=t.curva,smooth=c.map((v,i)=>{if(v===null)return v;const n=c.slice(Math.max(0,i-1),i+2).filter(x=>x!==null);return n.reduce((a,b)=>a+b)/n.length});
+    for(const p of t.fasi){let d='',pen=false;smooth.forEach((v,i)=>{const m=Math.min(i*t.passo,t.minuti);if(m<p.da-t.passo||m>p.a)return;if(v===null){pen=false;return}d+=(pen?'L':'M')+X(m).toFixed(1)+' '+Y(v).toFixed(1);pen=true});
+      if(d)add('path',{d,fill:'none',stroke:'var('+color+')','stroke-width':2.5,'stroke-linejoin':'round','stroke-dasharray':p.frigo&&list.length>1?'5 4':'none'})}});
   box.appendChild(svg);
 }
 function phaseRows(t){const box=$('phases');box.replaceChildren();if(!t)return;
@@ -181,7 +184,7 @@ $('start').onclick=()=>act(async()=>{
 $('stop').onclick=()=>{const b=$('stop');
   if(!armed){b.textContent='Sicuro? Tocca ancora';b.classList.add('sure');armed=setTimeout(()=>{armed=0;b.textContent='Fine prova';b.classList.remove('sure')},4000);return}
   clearTimeout(armed);armed=0;b.textContent='Fine prova';b.classList.remove('sure');
-  const id=now.prova.id;act(async()=>{await api('/api/prova/ferma','POST');await until(false);await loadPast();if(past.some(t=>t.id===id)&&!shown.has(id))await pick(id);scrollTo(0,0)})};
+  const id=now.prova.id;act(async()=>{await api('/api/prova/ferma','POST');await until(false);await loadPast();if(past.some(t=>t.id===id)&&!shown.has(id))await pick(id);$('chart').scrollIntoView({block:'center'})})};
 async function loop(){if(!busy)try{await refresh();if(!past.loaded){await loadPast();past.loaded=true}}catch(e){say(e.message)}setTimeout(loop,document.hidden?30000:10000)}
 loop();
 </script>
