@@ -136,8 +136,6 @@ constexpr uint32_t INFLUX_SUCCESS_PAUSE_MS = 250;
 // Spazio che la coda InfluxDB lascia sempre libero per prova e archivio.
 constexpr size_t STORAGE_RESERVE_BYTES = 200 * 1024;
 
-// Recipe data is changed only from the local configuration page. Each file is
-// replaced atomically so a power loss cannot leave the only copy truncated.
 // LittleFS offset of the default.csv table used before the OTA layout.
 constexpr uint32_t LEGACY_FS_PARTITION_ADDRESS = 0x290000;
 
