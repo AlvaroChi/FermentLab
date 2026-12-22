@@ -1,53 +1,46 @@
 # FermentLab
 
-Laboratorio aperto per raccogliere esperimenti, documentazione, formulazioni e
-registrazioni legate ai processi di fermentazione e agli strumenti usati per
-misurarli.
+Un vaso, un sensore di altezza, due termometri. Dice **quanto cresce un impasto
+da pizza** e in quanto tempo raddoppia, così si confrontano caldo e freddo,
+tanto e poco lievito, autolisi, farine.
 
-## Organizzazione
+Non è uno strumento scientifico: la massa è piccola e il sensore sbaglia di
+circa un millimetro. Serve a vedere le differenze tra un impasto e l'altro.
 
-- `experiments/`: prove in evoluzione, con codice, note e piccoli dataset.
-- `docs/`: procedure e conoscenze consolidate.
-- `formulations/`: formule e ricette versionate.
-- `records/`: registrazioni di prove e fermentazioni reali, ordinate per data.
-- `tools/`: strumenti riutilizzabili tra più esperimenti.
+## Come si usa
 
-Le cartelle vengono create quando compare il primo contenuto utile, evitando
-segnaposto vuoti.
+1. Apri `http://fermentlab.local` dal telefono.
+2. Scrivi farina, acqua, lievito, autolisi. Trovi già i valori dell'ultima volta.
+3. Metti l'impasto nel vaso, sensore sopra, **Inizia**.
+4. Frigo, fuori, di nuovo frigo: fai quello che vuoi, se ne accorge da solo.
+5. **Fine prova**. Il risultato resta in "Prove fatte": toccane una o più per
+   confrontare le curve.
 
-## Esperimenti attivi
+Il numero grande è la crescita rispetto alla partenza: **+100% = raddoppiato**.
+Alla fine resta un dato solo, per esempio *Raddoppiato 3 h 10 dopo il frigo*
+oppure *Massimo +60%*.
 
-### ESP32 + VL53L0X
+## Cosa conviene sapere
 
-Il primo esperimento verifica l'uso di un sensore di distanza VL53L0X con ESP32,
-come base per una futura caratterizzazione e calibrazione:
+- **Frigo:** sotto 10° è frigo, sopra 14° è fuori, se dura almeno 10 minuti.
+  Aprire la porta non conta. La scheda ci mette un po' ad accorgersene, ma
+  segna l'ora in cui il cambio è iniziato.
+- **Partenza:** è il punto più basso delle prime due ore, perché appena messo
+  nel vaso l'impasto si allarga e cala.
+- **Corrente via o Wi-Fi assente:** la prova è salvata sulla scheda a ogni
+  misura, una ogni due minuti. Quando torna la corrente riparte da dov'era,
+  appena la scheda sa di nuovo che ore sono (serve il Wi-Fi).
+- **NAS e InfluxDB sono facoltativi.** Se configurati ricevono tutte le misure.
+- La scheda tiene le ultime 30 prove.
 
-[`experiments/esp32/vl53l0x-characterization/`](experiments/esp32/vl53l0x-characterization/)
+## Cosa c'è nel repository
 
-Il firmware operativo applica la calibrazione validata e misura la crescita
-rispetto alla distanza iniziale:
+| Cartella | Cosa |
+|---|---|
+| [`experiments/esp32/fermentation-session-logger`](experiments/esp32/fermentation-session-logger/) | **Il firmware in uso**: montaggio, aggiornamenti, sviluppo |
+| `analysis/fermentlab_analyzer` | Analisi avanzata su PC dei dati in InfluxDB. Per l'uso normale non serve |
+| `experiments/esp32/vl53l0x-characterization`, `fermentation-height-monitor` | Prove iniziali del sensore, concluse |
+| `hardware/kicad` | Schema elettrico |
+| `tools` | Registrazione via cavo USB |
 
-[`experiments/esp32/fermentation-height-monitor/`](experiments/esp32/fermentation-height-monitor/)
-
-Il logger di sessione aggiunge Wi-Fi/NTP, timestamp locale, JSON Lines e
-apertura/chiusura tramite pulsante:
-
-[`experiments/esp32/fermentation-session-logger/`](experiments/esp32/fermentation-session-logger/)
-
-### Milestone stabile: ESP32-S3-Zero
-
-Il logger sul Waveshare ESP32-S3-Zero ha raggiunto una milestone funzionante e
-verificata il 9 agosto 2026: START stabile, acquisizione periodica, coda
-LittleFS resistente ai reset e invio ESP32 -> Wi-Fi -> InfluxDB senza PC
-collegato alla scheda. Il riferimento e le prove eseguite sono documentati in:
-
-[`experiments/esp32/fermentation-session-logger/MILESTONE_STABLE.md`](experiments/esp32/fermentation-session-logger/MILESTONE_STABLE.md)
-
-Per compilare il firmware dalla radice del repository:
-
-```powershell
-pio run -d experiments/esp32/vl53l0x-characterization
-```
-
-Il repository non deve contenere credenziali Wi-Fi, token, chiavi private o
-registrazioni con informazioni personali.
+Nel repository non vanno mai password Wi-Fi o token.

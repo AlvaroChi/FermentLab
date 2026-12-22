@@ -33,6 +33,20 @@ void appendIntegerField(String& output, const char* key, uint32_t value,
   hasField = true;
 }
 
+void appendStringField(String& output, const char* key, const char* value,
+                       bool& hasField) {
+  if (*value == '\0') return;
+  output += hasField ? ',' : ' ';
+  output += key;
+  output += "=\"";
+  for (; *value != '\0'; ++value) {
+    if (*value == '"' || *value == '\\') output += '\\';
+    output += *value;
+  }
+  output += '"';
+  hasField = true;
+}
+
 }  // namespace
 
 String toInfluxLineProtocol(const TelemetryRecord& record) {
@@ -53,8 +67,31 @@ String toInfluxLineProtocol(const TelemetryRecord& record) {
   appendFloatField(line, "humidity_pct", record.humidityPercent, hasField);
   appendFloatField(line, "distance_mm", record.distanceMm, hasField);
   appendFloatField(line, "dough_height_mm", record.doughHeightMm, hasField);
-  appendFloatField(line, "volume_ml", record.volumeMl, hasField);
   line += ' ';
   line += String(static_cast<unsigned long>(record.timestamp));
+  return line;
+}
+
+String recipeToInfluxLineProtocol(const char* deviceId, const DoughTest& test) {
+  String line;
+  line.reserve(480);
+  line += "session_start,device_id=";
+  appendEscapedTag(line, deviceId);
+  line += ",session_id=";
+  appendEscapedTag(line, test.sessionId);
+
+  bool hasField = false;
+  appendStringField(line, "schema", "fermentlab.session.v1", hasField);
+  appendStringField(line, "name",
+                    test.recipe.name[0] ? test.recipe.name : test.recipe.flour,
+                    hasField);
+  appendStringField(line, "flours_summary", test.recipe.flour, hasField);
+  appendStringField(line, "yeast_type", test.recipe.yeastType, hasField);
+  appendStringField(line, "notes", test.recipe.notes, hasField);
+  appendFloatField(line, "hydration_pct", test.recipe.hydrationPct, hasField);
+  appendFloatField(line, "yeast_pct", test.recipe.yeastPct, hasField);
+  appendFloatField(line, "autolyse_min", test.recipe.autolyseMin, hasField);
+  line += ' ';
+  line += String(static_cast<unsigned long>(test.startEpoch));
   return line;
 }

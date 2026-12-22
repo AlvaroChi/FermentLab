@@ -1,6 +1,8 @@
 #include "PersistentQueue.h"
 
+#include <algorithm>
 #include <cstring>
+#include <vector>
 
 #include "Config.h"
 
@@ -37,52 +39,17 @@ bool PersistentQueue::begin(fs::FS& filesystem) {
   }
   bool foundSegment = false;
   uint32_t highestSegmentId = 0;
+  pendingRecords_ = 0;
   for (File entry = directory.openNextFile(); entry;
        entry = directory.openNextFile()) {
     uint32_t segmentId = 0;
-    if (!entry.isDirectory() && parseSegmentId(entry.name(), segmentId)) {
-      if (!foundSegment || segmentId > highestSegmentId) {
-        highestSegmentId = segmentId;
-      }
-      foundSegment = true;
-      const char* rawName = entry.name();
-      const char* baseName = std::strrchr(rawName, '/');
-      baseName = baseName == nullptr ? rawName : baseName + 1;
-      const String path =
-          String(Config::TELEMETRY_QUEUE_DIRECTORY) + "/" + baseName;
-      entry.close();
-      if (!repairSegment(path)) {
-        directory.close();
-        return false;
-      }
-    }
-  }
-  directory.close();
-
-  uint32_t minimumId = 0;
-  uint32_t maximumId = 0;
-  size_t count = 0;
-  size_t bytes = 0;
-  if (!scan(&minimumId, &maximumId, &count, &bytes)) {
-    return false;
-  }
-  pendingRecords_ = 0;
-  directory = filesystem_->open(Config::TELEMETRY_QUEUE_DIRECTORY);
-  if (!directory || !directory.isDirectory()) {
-    return false;
-  }
-  for (File entry = directory.openNextFile(); entry;
-       entry = directory.openNextFile()) {
-    uint32_t ignored = 0;
-    if (!entry.isDirectory() && parseSegmentId(entry.name(), ignored)) {
-      const char* rawName = entry.name();
-      const char* baseName = std::strrchr(rawName, '/');
-      baseName = baseName == nullptr ? rawName : baseName + 1;
-      const String path =
-          String(Config::TELEMETRY_QUEUE_DIRECTORY) + "/" + baseName;
-      entry.close();
-      pendingRecords_ += countRecordsInSegment(path);
-    }
+    const bool isSegment =
+        !entry.isDirectory() && parseSegmentId(entry.name(), segmentId);
+    entry.close();
+    if (!isSegment) continue;
+    highestSegmentId = std::max(highestSegmentId, segmentId);
+    foundSegment = true;
+    pendingRecords_ += countRecordsInSegment(segmentPath(segmentId));
   }
   directory.close();
   currentSegmentId_ = foundSegment ? highestSegmentId + 1 : 0;
@@ -126,21 +93,32 @@ bool PersistentQueue::enqueue(const String& lineProtocol) {
 }
 
 bool PersistentQueue::peekOldest(String& path, size_t& bytes) const {
-  uint32_t minimumId = 0;
-  uint32_t maximumId = 0;
-  size_t count = 0;
-  size_t ignoredBytes = 0;
-  if (!scan(&minimumId, &maximumId, &count, &ignoredBytes) || count == 0) {
+  if (filesystem_ == nullptr || pendingRecords_ == 0) {
     return false;
   }
-  path = segmentPath(minimumId);
-  File file = filesystem_->open(path, FILE_READ);
-  if (!file) {
+  File directory = filesystem_->open(Config::TELEMETRY_QUEUE_DIRECTORY);
+  if (!directory || !directory.isDirectory()) {
     return false;
   }
-  file.close();
-  bytes = validSegmentBytes(path);
-  return bytes > 0;
+  std::vector<uint32_t> ids;
+  for (File entry = directory.openNextFile(); entry;
+       entry = directory.openNextFile()) {
+    uint32_t id = 0;
+    if (!entry.isDirectory() && parseSegmentId(entry.name(), id)) {
+      ids.push_back(id);
+    }
+    entry.close();
+  }
+  directory.close();
+  // Only the oldest segment is read. A segment without a complete record (cut
+  // by a power loss) is skipped, never deleted.
+  std::sort(ids.begin(), ids.end());
+  for (const uint32_t id : ids) {
+    path = segmentPath(id);
+    bytes = validSegmentBytes(path);
+    if (bytes > 0) return true;
+  }
+  return false;
 }
 
 File PersistentQueue::openForRead(const char* path) const {
@@ -166,76 +144,6 @@ bool PersistentQueue::remove(const char* path) {
   return true;
 }
 
-size_t PersistentQueue::segmentCount() const {
-  uint32_t minimumId = 0;
-  uint32_t maximumId = 0;
-  size_t count = 0;
-  size_t bytes = 0;
-  return scan(&minimumId, &maximumId, &count, &bytes) ? count : 0;
-}
-
-size_t PersistentQueue::pendingBytes() const {
-  uint32_t minimumId = 0;
-  uint32_t maximumId = 0;
-  size_t count = 0;
-  size_t bytes = 0;
-  return scan(&minimumId, &maximumId, &count, &bytes) ? bytes : 0;
-}
-
-bool PersistentQueue::scan(uint32_t* minimumId, uint32_t* maximumId,
-                           size_t* count, size_t* bytes) const {
-  if (filesystem_ == nullptr) {
-    return false;
-  }
-  File directory = filesystem_->open(Config::TELEMETRY_QUEUE_DIRECTORY);
-  if (!directory || !directory.isDirectory()) {
-    return false;
-  }
-  *count = 0;
-  *bytes = 0;
-  for (File entry = directory.openNextFile(); entry;
-       entry = directory.openNextFile()) {
-    uint32_t id = 0;
-    if (!entry.isDirectory() && parseSegmentId(entry.name(), id)) {
-      const char* rawName = entry.name();
-      const char* baseName = std::strrchr(rawName, '/');
-      baseName = baseName == nullptr ? rawName : baseName + 1;
-      const String path =
-          String(Config::TELEMETRY_QUEUE_DIRECTORY) + "/" + baseName;
-      entry.close();
-      const size_t validBytes = validSegmentBytes(path);
-      if (validBytes == 0) {
-        continue;
-      }
-      if (*count == 0 || id < *minimumId) {
-        *minimumId = id;
-      }
-      if (*count == 0 || id > *maximumId) {
-        *maximumId = id;
-      }
-      ++*count;
-      *bytes += validBytes;
-      continue;
-    }
-    entry.close();
-  }
-  directory.close();
-  return true;
-}
-
-bool PersistentQueue::repairSegment(const String& path) {
-  File file = filesystem_->open(path, FILE_READ);
-  if (!file) {
-    return false;
-  }
-  file.close();
-  // Do not remove or rewrite incomplete segments here. A boot-time remove of
-  // the interrupted LittleFS entry caused lfs_alloc to divide by zero and
-  // trapped the ESP32-S3 in a permanent reboot loop. scan() ignores any file
-  // without a newline-terminated record.
-  return true;
-}
-
 size_t PersistentQueue::validSegmentBytes(const String& path) const {
   File file = filesystem_->open(path, FILE_READ);
   if (!file) {
@@ -243,11 +151,13 @@ size_t PersistentQueue::validSegmentBytes(const String& path) const {
   }
   size_t validSize = 0;
   size_t position = 0;
-  while (file.available()) {
-    if (file.read() == '\n') {
-      validSize = position + 1;
+  uint8_t buffer[256];
+  for (size_t n = file.read(buffer, sizeof(buffer)); n > 0;
+       n = file.read(buffer, sizeof(buffer))) {
+    for (size_t i = 0; i < n; ++i) {
+      if (buffer[i] == '\n') validSize = position + i + 1;
     }
-    ++position;
+    position += n;
   }
   file.close();
   return validSize;
@@ -259,10 +169,10 @@ size_t PersistentQueue::countRecordsInSegment(const String& path) const {
     return 0;
   }
   size_t records = 0;
-  while (file.available()) {
-    if (file.read() == '\n') {
-      ++records;
-    }
+  uint8_t buffer[256];
+  for (size_t n = file.read(buffer, sizeof(buffer)); n > 0;
+       n = file.read(buffer, sizeof(buffer))) {
+    records += std::count(buffer, buffer + n, static_cast<uint8_t>('\n'));
   }
   file.close();
   return records;

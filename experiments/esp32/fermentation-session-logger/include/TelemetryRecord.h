@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 
+#include "TestStore.h"
+
 struct TelemetryRecord {
   const char* deviceId = "";
   const char* sessionId = "";
@@ -13,7 +15,8 @@ struct TelemetryRecord {
   float humidityPercent = NAN;
   float distanceMm = NAN;
   float doughHeightMm = NAN;
-  float volumeMl = NAN;
 };
 
 String toInfluxLineProtocol(const TelemetryRecord& record);
+// Misura "session_start": la ricetta, per l'archivio su InfluxDB.
+String recipeToInfluxLineProtocol(const char* deviceId, const DoughTest& test);

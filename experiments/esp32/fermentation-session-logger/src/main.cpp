@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <ArduinoJson.h>
 #include <DallasTemperature.h>
 #include <LittleFS.h>
 #include <OneWire.h>
@@ -8,10 +9,13 @@
 #include <Wire.h>
 #include <esp_partition.h>
 #include <esp_system.h>
+#include <sys/time.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <utility>
 #include <time.h>
 
 #include "Config.h"
@@ -20,63 +24,14 @@
 #include "InfluxUploader.h"
 #include "OtaUpdater.h"
 #include "PersistentQueue.h"
-#include "SessionConfigStore.h"
 #include "TelemetryRecord.h"
+#include "TestStore.h"
 #include "WebInterface.h"
 
+// Margine per le pagine JSON: lo stack predefinito di loop() e' 8 KB.
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+
 namespace {
-
-void appendInfluxEscapedTag(String& output, const char* value) {
-  while (*value != '\0') {
-    if (*value == ' ' || *value == ',' || *value == '=' || *value == '\\') {
-      output += '\\';
-    }
-    output += *value++;
-  }
-}
-
-void appendInfluxIntegerField(String& output, const char* key, uint32_t value,
-                              bool& hasField) {
-  output += hasField ? ',' : ' ';
-  output += key;
-  output += '=';
-  output += String(value);
-  output += 'i';
-  hasField = true;
-}
-
-void appendInfluxFloatField(String& output, const char* key, float value,
-                            bool& hasField) {
-  if (isnan(value) || isinf(value)) {
-    return;
-  }
-  output += hasField ? ',' : ' ';
-  output += key;
-  output += '=';
-  output += String(value, 3);
-  hasField = true;
-}
-
-void appendInfluxStringField(String& output, const char* key,
-                             const String& value, bool& hasField) {
-  output += hasField ? ',' : ' ';
-  output += key;
-  output += '=';
-  output += '"';
-  for (size_t index = 0; index < value.length(); ++index) {
-    const char current = value[index];
-    if (current == '\\' || current == '"') {
-      output += '\\';
-    }
-    if (current == '\n' || current == '\r') {
-      output += ' ';
-      continue;
-    }
-    output += current;
-  }
-  output += '"';
-  hasField = true;
-}
 
 VL53L0X distanceSensor;
 OneWire doughOneWire(Config::DS18B20_PIN);
@@ -90,29 +45,22 @@ uint32_t doughConversionStartedMs = 0;
 float lastDoughTemperatureC = NAN;
 uint8_t ambientSensorAddress = Config::SHT3X_DEFAULT_I2C_ADDRESS;
 
+// La prova in corso. Viene riscritta su flash a ogni misura, cosi' un blackout
+// o un reset non la perdono: si riparte da dov'era.
 bool sessionActive = false;
-bool webToggleRequested = false;
-uint32_t webToggleRequestedAtMs = 0;
-bool baselineAvailable = false;
-float baselineDistanceMm = NAN;
-uint32_t sessionStartMs = 0;
+DoughTest currentTest;
+TestStore testStore;
+bool startRequested = false;
+bool stopRequested = false;
+uint32_t webRequestAtMs = 0;
 uint32_t lastReadingMs = 0;
-uint32_t sessionReadingIntervalSeconds =
-    Config::DEFAULT_READING_INTERVAL_S;
-uint32_t sequenceNumber = 0;
 time_t lastMeasurementTimestamp = 0;
 
 char deviceId[32] = {};
-char sessionId[64] = {};
-char sessionStartDate[9] = {};
-char sessionStartTime[7] = {};
-char activeFilePath[128] = {};
-File sessionFile;
 bool storageReady = false;
 bool telemetryQueueReady = false;
 PersistentQueue telemetryQueue;
 InfluxUploader influxUploader;
-bool influxFailureActive = false;
 WebInterface webInterface;
 DeviceSettings deviceSettings;
 OtaUpdater otaUpdater;
@@ -121,8 +69,6 @@ bool setupApActive = false;
 uint32_t wifiOfflineSinceMs = 0;
 uint32_t wifiConnectedSinceMs = 0;
 char setupApSsid[32] = {};
-SessionConfigStore sessionConfigStore;
-bool recipeConfigReady = false;
 
 bool wifiAttemptInProgress = false;
 bool wifiWasConnected = false;
@@ -148,32 +94,14 @@ uint8_t statusLedRed = 0;
 uint8_t statusLedGreen = 0;
 uint8_t statusLedBlue = 0;
 esp_reset_reason_t bootResetReason = ESP_RST_UNKNOWN;
-bool panicSafeMode = false;
-bool panicQueueSkipReported = false;
-bool panicSessionFileSkipReported = false;
-bool panicMeasurementSkipReported = false;
-bool sessionFileEnabled = true;
-uint32_t nextSessionFlushMs = 0;
+// Un crash isolato non deve fermare una prova di due giorni: la scheda riparte
+// e continua. Solo dopo tre crash di fila si mette in protezione.
+constexpr uint32_t CRASH_MAGIC = 0xF3A7C0DE;
+constexpr uint32_t CRASH_LIMIT = 3;
+RTC_NOINIT_ATTR uint32_t crashMagic;
+RTC_NOINIT_ATTR uint32_t crashCount;
+bool safeMode = false;
 bool sessionResumeAvailable = false;
-char pendingResumeId[64] = {};
-char pendingResumeDate[9] = {};
-char pendingResumeTime[7] = {};
-uint32_t pendingResumeSequence = 0;
-uint32_t pendingResumeInterval = 0;
-RTC_DATA_ATTR uint32_t crashBreadcrumb = 0;
-RTC_DATA_ATTR uint32_t lastPanicBreadcrumb = 0;
-uint32_t bootCrashBreadcrumb = 0;
-
-constexpr uint32_t BREADCRUMB_IDLE = 100;
-constexpr uint32_t BREADCRUMB_START_BEGIN = 200;
-constexpr uint32_t BREADCRUMB_START_FILE_OPEN = 210;
-constexpr uint32_t BREADCRUMB_START_ACTIVE = 220;
-constexpr uint32_t BREADCRUMB_MEASURE_BEGIN = 300;
-constexpr uint32_t BREADCRUMB_MEASURE_SENSORS = 310;
-constexpr uint32_t BREADCRUMB_MEASURE_SERIAL = 320;
-constexpr uint32_t BREADCRUMB_MEASURE_FILE = 330;
-constexpr uint32_t BREADCRUMB_MEASURE_QUEUE = 340;
-constexpr uint32_t BREADCRUMB_MEASURE_DONE = 399;
 
 enum class StatusLedPattern : uint8_t {
   Off,
@@ -275,63 +203,12 @@ const char* resetReasonText(esp_reset_reason_t reason) {
   }
 }
 
-void setCrashBreadcrumb(uint32_t code) {
-  crashBreadcrumb = code;
-}
-
-const char* crashBreadcrumbText(uint32_t code) {
-  switch (code) {
-    case BREADCRUMB_IDLE:
-      return "IDLE";
-    case BREADCRUMB_START_BEGIN:
-      return "START_BEGIN";
-    case BREADCRUMB_START_FILE_OPEN:
-      return "START_FILE_OPEN";
-    case BREADCRUMB_START_ACTIVE:
-      return "START_ACTIVE";
-    case BREADCRUMB_MEASURE_BEGIN:
-      return "MEASURE_BEGIN";
-    case BREADCRUMB_MEASURE_SENSORS:
-      return "MEASURE_SENSORS";
-    case BREADCRUMB_MEASURE_SERIAL:
-      return "MEASURE_SERIAL";
-    case BREADCRUMB_MEASURE_FILE:
-      return "MEASURE_FILE";
-    case BREADCRUMB_MEASURE_QUEUE:
-      return "MEASURE_QUEUE";
-    case BREADCRUMB_MEASURE_DONE:
-      return "MEASURE_DONE";
-    default:
-      return "UNKNOWN";
-  }
-}
-
 void printJsonFloat(Print& output, float value, uint8_t decimals = 3) {
   if (isnan(value) || isinf(value)) {
     output.print(F("null"));
   } else {
     output.print(value, decimals);
   }
-}
-
-void printJsonString(Print& output, const String& value) {
-  output.print('"');
-  for (size_t index = 0; index < value.length(); ++index) {
-    const char c = value[index];
-    if (c == '\\' || c == '"') {
-      output.print('\\');
-      output.print(c);
-    } else if (c == '\n') {
-      output.print(F("\\n"));
-    } else if (c == '\r') {
-      output.print(F("\\r"));
-    } else if (c == '\t') {
-      output.print(F("\\t"));
-    } else {
-      output.print(c);
-    }
-  }
-  output.print('"');
 }
 
 void emitEvent(const char* type, const char* code) {
@@ -412,12 +289,9 @@ bool patternLevel(StatusLedPattern pattern, uint32_t nowMs) {
 }
 
 StatusLedState currentStatusLedState() {
-  const bool errorActive =
-      !storageReady || !telemetryQueueReady ||
-      WiFi.status() != WL_CONNECTED || !webInterface.running() ||
-      !distanceSensorReady || !ambientSensorReady || !doughSensorReady ||
-      isnan(lastDoughTemperatureC) || !recipeConfigReady ||
-      !ntpReadyReported || influxFailureActive;
+  // In frigo il Wi-Fi puo' sparire e il NAS puo' essere spento: non sono
+  // errori. Rosso solo se la prova e' davvero in pericolo.
+  const bool errorActive = !storageReady || !distanceSensorReady || safeMode;
   if (errorActive) {
     return {StatusLedPattern::FastBlink, 24, 0, 0};
   }
@@ -1124,492 +998,145 @@ float calibratedExternalDistanceMm(float rawMedianMm) {
   return NAN;
 }
 
-void writeSessionStart(Print& output, time_t timestamp,
-                       const char* isoTimestamp) {
-  output.print(F("{\"schema\":\"fermentlab.session.v1\",\"type\":\"session_start\",\"device_id\":\""));
-  output.print(deviceId);
-  output.print(F("\",\"session_id\":\""));
-  output.print(sessionId);
-  output.print(F("\",\"timestamp\":\""));
-  output.print(isoTimestamp);
-  output.print(F("\",\"epoch_s\":"));
-  output.print(static_cast<unsigned long>(timestamp));
-  output.print(F(",\"timezone\":\"Europe/Rome\",\"interval_s\":"));
-  output.print(sessionReadingIntervalSeconds);
-  output.print(F(",\"recipe_name\":"));
-  printJsonString(output, sessionConfigStore.draftName());
-  output.print(F(",\"recipe_flours\":"));
-  printJsonString(output, sessionConfigStore.draftFlourSummary());
-  output.print(F(",\"recipe_hydration_pct\":"));
-  printJsonFloat(output, sessionConfigStore.draftHydrationPercent(), 1);
-  output.println(F("}"));
-}
-
-String buildSessionStartLineProtocol(time_t timestamp, const char* isoTimestamp) {
-  const String draftName = sessionConfigStore.draftName();
-  const String draftFlours = sessionConfigStore.draftFlourSummary();
-  const float hydration = sessionConfigStore.draftHydrationPercent();
-
-  String line;
-  line.reserve(320);
-  line += F("session_start,device_id=");
-  appendInfluxEscapedTag(line, deviceId);
-  line += F(",session_id=");
-  appendInfluxEscapedTag(line, sessionId);
-
-  bool hasField = false;
-  appendInfluxStringField(line, "schema", String("fermentlab.session.v1"),
-                         hasField);
-  appendInfluxStringField(line, "type", String("session_start"), hasField);
-  appendInfluxStringField(line, "timestamp", String(isoTimestamp), hasField);
-  appendInfluxIntegerField(line, "epoch_s", static_cast<uint32_t>(timestamp),
-                           hasField);
-  appendInfluxStringField(line, "timezone", String("Europe/Rome"), hasField);
-  appendInfluxIntegerField(line, "interval_s", sessionReadingIntervalSeconds,
-                           hasField);
-  appendInfluxStringField(line, "name", draftName, hasField);
-  appendInfluxStringField(line, "flours_summary", draftFlours, hasField);
-  appendInfluxFloatField(line, "hydration_pct", hydration, hasField);
-  return line;
-}
-
-[[maybe_unused]] void emitSessionStartToInflux(time_t timestamp,
-                                               const char* isoTimestamp) {
-  if (!telemetryQueueReady) {
-    emitEvent("error", "SESSION_START_QUEUE_NOT_READY");
-    return;
+// Distanza calibrata -> altezza dell'impasto; NAN se fuori dal campo valido.
+float doughHeightFrom(const FilteredDistance& distance, float* distanceMm) {
+  *distanceMm = NAN;
+  if (!distance.available()) return NAN;
+  const float corrected =
+      calibratedExternalDistanceMm(static_cast<float>(distance.median));
+  if (!std::isfinite(corrected) || corrected < Config::CALIBRATED_MIN_MM ||
+      corrected > Config::CALIBRATED_MAX_MM) {
+    return NAN;
   }
-  if (!telemetryQueue.enqueue(buildSessionStartLineProtocol(timestamp,
-                                                           isoTimestamp))) {
-    emitEvent("error", "SESSION_START_QUEUE_WRITE_FAILED");
-  }
+  *distanceMm = corrected;
+  return Config::SENSOR_TO_CONTAINER_BOTTOM_MM - corrected;
 }
 
-void emitSessionStart(time_t timestamp, const char* isoTimestamp) {
-  writeSessionStart(Serial, timestamp, isoTimestamp);
-  // Keep START metadata out of filesystem-backed writes. Enqueuing the
-  // session_start record here reintroduced the ESP32-S3 reset that makes the
-  // browser report a network error immediately after START. Measurements are
-  // still persisted and uploaded through the regular telemetry queue.
-  (void)timestamp;
-  (void)isoTimestamp;
-}
-
-void saveSessionState() {
-  if (!storageReady || !sessionActive) return;
-  File f = LittleFS.open(Config::SESSION_RESUME_FILE, FILE_WRITE);
-  if (!f) { emitEvent("error", "SESSION_STATE_SAVE_FAILED"); return; }
-  f.print(F("{\"session_id\":\""));
-  f.print(sessionId);
-  f.print(F("\",\"start_date\":\""));
-  f.print(sessionStartDate);
-  f.print(F("\",\"start_time\":\""));
-  f.print(sessionStartTime);
-  f.print(F("\",\"sequence\":"));
-  f.print(sequenceNumber);
-  f.print(F(",\"interval_s\":"));
-  f.print(sessionReadingIntervalSeconds);
-  f.println(F("}"));
-  f.close();
-}
-
-void clearSessionState() {
-  sessionResumeAvailable = false;
-  if (storageReady) LittleFS.remove(Config::SESSION_RESUME_FILE);
+// L'archivio su InfluxDB e' facoltativo. Se non e' configurato non si accoda
+// nulla, e un NAS spento a lungo non puo' riempire la memoria della prova.
+bool telemetryWanted() {
+  return telemetryQueueReady && !safeMode &&
+         deviceSettings.anyInfluxConfigured() &&
+         LittleFS.totalBytes() - LittleFS.usedBytes() >
+             Config::STORAGE_RESERVE_BYTES;
 }
 
 void emitMeasurement() {
-  setCrashBreadcrumb(BREADCRUMB_MEASURE_BEGIN);
   const DoughReading dough = currentDoughReading();
   const AmbientReading ambient = readAmbientMeasurement();
   const FilteredDistance distance = acquireFilteredDistance();
-  setCrashBreadcrumb(BREADCRUMB_MEASURE_SENSORS);
+  float distanceMm = NAN;
+  const float heightMm = doughHeightFrom(distance, &distanceMm);
 
-  float correctedDistanceMm = NAN;
-  float growthMm = NAN;
-  float doughHeightMm = NAN;
-  float volumeMl = NAN;
-  const char* distanceStatus = "INSUFFICIENT_READINGS";
-  if (!distanceSensorReady) {
-    distanceStatus = "VL53L0X_NOT_READY";
-  } else if (distance.available()) {
-    correctedDistanceMm =
-        calibratedExternalDistanceMm(static_cast<float>(distance.median));
-    if (!std::isfinite(correctedDistanceMm) ||
-        correctedDistanceMm < Config::CALIBRATED_MIN_MM ||
-        correctedDistanceMm > Config::CALIBRATED_MAX_MM) {
-      correctedDistanceMm = NAN;
-      distanceStatus = "OUTSIDE_CALIBRATED_RANGE";
-    } else {
-      if (!baselineAvailable) {
-        baselineDistanceMm = correctedDistanceMm;
-        baselineAvailable = true;
-        distanceStatus = "BASELINE_INITIALIZED";
-      } else {
-        distanceStatus = "OK";
-      }
-      growthMm = baselineDistanceMm - correctedDistanceMm;
-      if (Config::SENSOR_TO_CONTAINER_BOTTOM_MM > 0.0f) {
-        doughHeightMm =
-            Config::SENSOR_TO_CONTAINER_BOTTOM_MM - correctedDistanceMm;
-      }
-      if (!isnan(doughHeightMm) && doughHeightMm >= 0.0f &&
-          Config::CONTAINER_CROSS_SECTION_CM2 > 0.0f) {
-        volumeMl =
-            Config::CONTAINER_CROSS_SECTION_CM2 * doughHeightMm / 10.0f;
-      }
-    }
-  }
-
-  const uint32_t currentSequence = sequenceNumber++;
-  const uint32_t elapsedMs = millis() - sessionStartMs;
-  const auto writeMeasurement = [&](Print& output) {
-    output.print(F("{\"schema\":\"fermentlab.measurement.v1\",\"type\":\"measurement\",\"device_id\":\""));
-    output.print(deviceId);
-    output.print(F("\",\"session_id\":\""));
-    output.print(sessionId);
-    output.print(F("\",\"sequence\":"));
-    output.print(currentSequence);
-    output.print(F(",\"elapsed_ms\":"));
-    output.print(elapsedMs);
-    output.print(F(",\"ambient_temperature_c\":"));
-    printJsonFloat(output, ambient.temperatureC);
-    output.print(F(",\"dough_temperature_c\":"));
-    printJsonFloat(output, dough.temperatureC);
-    output.print(F(",\"dough_status\":\""));
-    output.print(doughStatusText(dough.status));
-    output.print(F("\""));
-    output.print(F(",\"ambient_humidity_pct\":"));
-    printJsonFloat(output, ambient.humidityPercent);
-    output.print(F(",\"ambient_status\":\""));
-    output.print(ambientStatusText(ambient.status));
-    output.print(F("\",\"distance_samples_valid\":"));
-    output.print(distance.validCount);
-    output.print(F(",\"distance_attempts\":"));
-    output.print(distance.attempts);
-    output.print(F(",\"distance_raw_min_mm\":"));
-    if (distance.available()) output.print(distance.minimum); else output.print(F("null"));
-    output.print(F(",\"distance_raw_mean_mm\":"));
-    printJsonFloat(output, distance.mean);
-    output.print(F(",\"distance_raw_median_mm\":"));
-    if (distance.available()) output.print(distance.median); else output.print(F("null"));
-    output.print(F(",\"distance_raw_max_mm\":"));
-    if (distance.available()) output.print(distance.maximum); else output.print(F("null"));
-    output.print(F(",\"distance_corrected_mm\":"));
-    printJsonFloat(output, correctedDistanceMm);
-    output.print(F(",\"growth_mm\":"));
-    printJsonFloat(output, growthMm);
-    output.print(F(",\"dough_height_mm\":"));
-    printJsonFloat(output, doughHeightMm);
-    output.print(F(",\"volume_ml\":"));
-    printJsonFloat(output, volumeMl);
-    output.print(F(",\"distance_status\":\""));
-    output.print(distanceStatus);
-    output.println(F("\"}"));
-  };
-
-  writeMeasurement(Serial);
-  setCrashBreadcrumb(BREADCRUMB_MEASURE_SERIAL);
-  if (sessionFileEnabled && sessionFile) {
-    writeMeasurement(sessionFile);
-    setCrashBreadcrumb(BREADCRUMB_MEASURE_FILE);
-
-    if (!panicSafeMode && millis() >= nextSessionFlushMs) {
-      sessionFile.flush();
-      nextSessionFlushMs = millis() + 5000UL;
-    }
-  }
-
-  TelemetryRecord record;
-  record.deviceId = deviceId;
-  record.sessionId = sessionId;
-  record.sequence = currentSequence;
-  record.timestamp = static_cast<time_t>(time(nullptr));
-  record.elapsedMs = elapsedMs;
-  record.doughTemperatureC = dough.temperatureC;
-  record.ambientTemperatureC = ambient.temperatureC;
-  record.humidityPercent = ambient.humidityPercent;
-  record.distanceMm = correctedDistanceMm;
-  record.doughHeightMm = doughHeightMm;
-  record.volumeMl = volumeMl;
-  setCrashBreadcrumb(BREADCRUMB_MEASURE_QUEUE);
-  if (panicSafeMode) {
-    if (!panicQueueSkipReported) {
-      emitEvent("warning", "PANIC_SAFE_MODE_QUEUE_DISABLED");
-      panicQueueSkipReported = true;
-    }
-  } else if (!telemetryQueueReady ||
-             !telemetryQueue.enqueue(toInfluxLineProtocol(record))) {
-    emitEvent("error", "TELEMETRY_QUEUE_WRITE_FAILED");
-  }
-  lastMeasurementTimestamp = time(nullptr);
-  if (sequenceNumber % Config::SESSION_STATE_SAVE_INTERVAL == 0) {
-    saveSessionState();
-  }
-  setCrashBreadcrumb(BREADCRUMB_MEASURE_DONE);
-}
-
-void dumpSavedFile(const char* path, const char* filename) {
-  File savedFile = LittleFS.open(path, FILE_READ);
-  if (!savedFile) {
-    emitEvent("error", "FILE_DUMP_OPEN_FAILED");
-    return;
-  }
-  Serial.print(F("{\"schema\":\"fermentlab.event.v1\",\"type\":\"file_dump_start\",\"device_id\":\""));
-  Serial.print(deviceId);
-  Serial.print(F("\",\"filename\":\""));
-  Serial.print(filename);
-  Serial.println(F("\"}"));
-  while (savedFile.available()) {
-    String line = savedFile.readStringUntil('\n');
-    line.trim();
-    if (line.length() > 0) {
-      Serial.println(line);
-    }
-  }
-  savedFile.close();
-  Serial.print(F("{\"schema\":\"fermentlab.event.v1\",\"type\":\"file_dump_end\",\"device_id\":\""));
-  Serial.print(deviceId);
-  Serial.print(F("\",\"filename\":\""));
-  Serial.print(filename);
-  Serial.println(F("\"}"));
-}
-
-void loadSessionStateIfAvailable() {
-  sessionResumeAvailable = false;
-  if (!storageReady || panicSafeMode) return;
-  if (!LittleFS.exists(Config::SESSION_RESUME_FILE)) return;
-  File f = LittleFS.open(Config::SESSION_RESUME_FILE, FILE_READ);
-  if (!f) return;
-  String content;
-  content.reserve(200);
-  while (f.available()) content += static_cast<char>(f.read());
-  f.close();
-
-  auto extractStr = [&](const char* key, char* buf, size_t bufSize) -> bool {
-    String search = String('"') + key + "\":\"";
-    int start = content.indexOf(search);
-    if (start < 0) return false;
-    start += search.length();
-    int end = content.indexOf('"', start);
-    if (end < 0) return false;
-    content.substring(start, end).toCharArray(buf, bufSize);
-    return true;
-  };
-  auto extractUint = [&](const char* key, uint32_t& out) -> bool {
-    String search = String('"') + key + "\":";
-    int pos = content.indexOf(search);
-    if (pos < 0) return false;
-    out = static_cast<uint32_t>(content.substring(pos + search.length()).toInt());
-    return true;
-  };
-
-  if (!extractStr("session_id", pendingResumeId, sizeof(pendingResumeId)) ||
-      !extractStr("start_date", pendingResumeDate, sizeof(pendingResumeDate)) ||
-      !extractStr("start_time", pendingResumeTime, sizeof(pendingResumeTime))) {
-    emitEvent("warning", "SESSION_RESUME_STATE_CORRUPT");
-    LittleFS.remove(Config::SESSION_RESUME_FILE);
-    return;
-  }
-  pendingResumeSequence = 0;
-  pendingResumeInterval = Config::DEFAULT_READING_INTERVAL_S;
-  extractUint("sequence", pendingResumeSequence);
-  extractUint("interval_s", pendingResumeInterval);
-  sessionResumeAvailable = true;
-  emitEvent("status", "SESSION_RESUME_AVAILABLE");
-}
-
-void resumeSession() {
-  if (!sessionResumeAvailable || sessionActive) return;
-  if (!storageReady || !distanceSensorReady || !ambientSensorReady) return;
-  if (time(nullptr) < Config::MIN_VALID_EPOCH) return;
-
-  strlcpy(sessionId, pendingResumeId, sizeof(sessionId));
-  strlcpy(sessionStartDate, pendingResumeDate, sizeof(sessionStartDate));
-  strlcpy(sessionStartTime, pendingResumeTime, sizeof(sessionStartTime));
-  sequenceNumber = pendingResumeSequence;
-  sessionReadingIntervalSeconds = pendingResumeInterval;
-  sessionResumeAvailable = false;
-  sessionFileEnabled = false;
-  activeFilePath[0] = '\0';
-  baselineAvailable = false;
-  baselineDistanceMm = NAN;
-  nextSessionFlushMs = millis() + 5000UL;
-  sessionStartMs = millis();
-  sessionActive = true;
-  setCrashBreadcrumb(BREADCRUMB_START_ACTIVE);
-
+  // Il tempo viene dall'orologio, non da millis(): resta giusto dopo un reset.
   const time_t now = time(nullptr);
-  char isoNow[40] = {};
-  formatLocalTime(now, isoNow, sizeof(isoNow));
-  Serial.print(F("{\"schema\":\"fermentlab.event.v1\",\"type\":\"session_resumed\",\"device_id\":\""));
-  Serial.print(deviceId);
-  Serial.print(F("\",\"session_id\":\""));
-  Serial.print(sessionId);
-  Serial.print(F("\",\"timestamp\":\""));
-  Serial.print(isoNow);
-  Serial.print(F("\",\"sequence_from\":"));
-  Serial.print(sequenceNumber);
+  const uint32_t elapsedS =
+      now > static_cast<time_t>(currentTest.startEpoch)
+          ? static_cast<uint32_t>(now - currentTest.startEpoch)
+          : 0;
+  const uint32_t sequence = currentTest.sequence++;
+  currentTest.tracker.add(elapsedS / 60, heightMm, dough.temperatureC,
+                          ambient.temperatureC);
+  if (!testStore.saveActive(currentTest)) {
+    emitEvent("error", "TEST_SAVE_FAILED");
+  }
+
+  Serial.print(F("{\"schema\":\"fermentlab.measurement.v1\",\"type\":\"measurement\",\"session_id\":\""));
+  Serial.print(currentTest.sessionId);
+  Serial.print(F("\",\"sequence\":"));
+  Serial.print(sequence);
+  Serial.print(F(",\"elapsed_ms\":"));
+  Serial.print(elapsedS * 1000UL);
+  Serial.print(F(",\"ambient_temperature_c\":"));
+  printJsonFloat(Serial, ambient.temperatureC);
+  Serial.print(F(",\"dough_temperature_c\":"));
+  printJsonFloat(Serial, dough.temperatureC);
+  Serial.print(F(",\"dough_height_mm\":"));
+  printJsonFloat(Serial, heightMm);
   Serial.println(F("}"));
 
-  lastReadingMs = millis();
-  emitEvent("status", "SESSION_RESUMED");
+  if (telemetryWanted()) {
+    // La ricetta parte con la prima misura e non allo START, dove le scritture
+    // su LittleFS facevano resettare la scheda.
+    if (sequence == 0 &&
+        !telemetryQueue.enqueue(
+            recipeToInfluxLineProtocol(deviceId, currentTest))) {
+      emitEvent("error", "RECIPE_QUEUE_WRITE_FAILED");
+    }
+    TelemetryRecord record;
+    record.deviceId = deviceId;
+    record.sessionId = currentTest.sessionId;
+    record.sequence = sequence;
+    record.timestamp = now;
+    record.elapsedMs = elapsedS * 1000UL;
+    record.doughTemperatureC = dough.temperatureC;
+    record.ambientTemperatureC = ambient.temperatureC;
+    record.humidityPercent = ambient.humidityPercent;
+    record.distanceMm = distanceMm;
+    record.doughHeightMm = heightMm;
+    if (!telemetryQueue.enqueue(toInfluxLineProtocol(record))) {
+      emitEvent("error", "TELEMETRY_QUEUE_WRITE_FAILED");
+    }
+  }
+  lastMeasurementTimestamp = now;
+}
+
+const char* startBlocker() {
+  if (safeMode) {
+    return "La scheda si è riavviata troppe volte. Staccala dalla corrente e riattaccala.";
+  }
+  if (!storageReady) return "La memoria della scheda non risponde.";
+  if (!distanceSensorReady) {
+    return "Non trovo il sensore di altezza. Controlla il cavo.";
+  }
+  return nullptr;
 }
 
 void startSession() {
-  setCrashBreadcrumb(BREADCRUMB_START_BEGIN);
-  if (sessionActive) {
-    return;
-  }
-  if (!storageReady) {
-    emitEvent("error", "SESSION_REJECTED_STORAGE_NOT_READY");
-    return;
-  }
-  if (!distanceSensorReady || !ambientSensorReady) {
-    emitEvent("error", "SESSION_REJECTED_SENSOR_NOT_READY");
-    return;
-  }
-
-  if (panicSafeMode) {
-    const time_t startTimestamp = time(nullptr);
-    if (startTimestamp < Config::MIN_VALID_EPOCH ||
-        startTimestamp < 0) {
-      emitEvent("error", "SESSION_REJECTED_TIME_UNAVAILABLE");
-      return;
-    }
-    const unsigned long epochValue = static_cast<unsigned long>(startTimestamp);
-    snprintf(sessionStartDate, sizeof(sessionStartDate), "%08lu",
-         epochValue % 100000000UL);
-    snprintf(sessionStartTime, sizeof(sessionStartTime), "%06lu",
-         epochValue % 1000000UL);
-    snprintf(sessionId, sizeof(sessionId), "panic-%08lu-%s",
-         epochValue % 100000000UL, deviceId);
-    sessionReadingIntervalSeconds = Config::DEFAULT_READING_INTERVAL_S;
-    sequenceNumber = 0;
-    nextSessionFlushMs = millis() + 5000UL;
-    sessionStartMs = millis();
-    sessionActive = true;
-    setCrashBreadcrumb(BREADCRUMB_START_ACTIVE);
-    lastReadingMs = millis();
-    sessionFileEnabled = false;
-    activeFilePath[0] = '\0';
-    panicSessionFileSkipReported = true;
-    baselineAvailable = false;
-    baselineDistanceMm = NAN;
-    return;
-  }
-
-  String recipeError;
-  if (!recipeConfigReady || !sessionConfigStore.draftValid(&recipeError)) {
-    emitEvent("error", "SESSION_REJECTED_RECIPE_NOT_READY");
-    return;
-  }
-  if (time(nullptr) < Config::MIN_VALID_EPOCH) {
+  if (sessionActive || startBlocker() != nullptr) return;
+  const time_t now = time(nullptr);
+  char iso[40] = {};
+  char date[9] = {};
+  char clock[7] = {};
+  if (now < Config::MIN_VALID_EPOCH ||
+      !formatLocalTime(now, iso, sizeof(iso), date, sizeof(date), clock,
+                       sizeof(clock))) {
     emitEvent("error", "SESSION_REJECTED_TIME_UNAVAILABLE");
     return;
   }
-
-  const time_t startTimestamp = time(nullptr);
-  char isoTimestamp[40] = {};
-  if (!formatLocalTime(startTimestamp, isoTimestamp, sizeof(isoTimestamp),
-                       sessionStartDate, sizeof(sessionStartDate),
-                       sessionStartTime, sizeof(sessionStartTime))) {
-    emitEvent("error", "SESSION_REJECTED_TIME_FORMAT");
-    return;
-  }
-
-  snprintf(sessionId, sizeof(sessionId), "%s-%s-%s", sessionStartDate,
-           sessionStartTime, deviceId);
-  sessionFileEnabled = false;
-  activeFilePath[0] = '\0';
-  if (panicSafeMode && !panicSessionFileSkipReported) {
-    emitEvent("warning", "PANIC_SAFE_MODE_SESSION_FILE_DISABLED");
-    panicSessionFileSkipReported = true;
-  }
-  baselineAvailable = false;
-  baselineDistanceMm = NAN;
-  sessionReadingIntervalSeconds =
-      sessionConfigStore.draftReadingIntervalSeconds();
-  sequenceNumber = 0;
-  nextSessionFlushMs = millis() + 5000UL;
-  sessionStartMs = millis();
+  currentTest.begin(testStore.recipe(), static_cast<uint32_t>(now));
+  snprintf(currentTest.sessionId, sizeof(currentTest.sessionId), "%s-%s-%s",
+           date, clock, deviceId);
+  sessionResumeAvailable = false;
   sessionActive = true;
-  setCrashBreadcrumb(BREADCRUMB_START_ACTIVE);
-  emitSessionStart(startTimestamp, isoTimestamp);
-  // Do not touch LittleFS in the START path. The resume checkpoint is written
-  // later by emitMeasurement(), outside the web command's critical window.
-  // Start with a clean interval window. Triggering a measurement immediately
-  // after START was causing a panic on some boards during filesystem writes.
-  lastReadingMs = millis();
+  // Niente scritture su flash qui (vedi README, "Da non toccare"). La prima
+  // misura arriva dopo pochi secondi, dal ciclo normale.
+  lastReadingMs = millis() - Config::READING_INTERVAL_S * 1000UL +
+                  Config::FIRST_READING_DELAY_MS;
+  Serial.print(F("{\"schema\":\"fermentlab.session.v1\",\"type\":\"session_start\",\"session_id\":\""));
+  Serial.print(currentTest.sessionId);
+  Serial.println(F("\"}"));
+}
+
+void resumeSession() {
+  sessionResumeAvailable = false;
+  sessionActive = true;
+  lastReadingMs = millis() - Config::READING_INTERVAL_S * 1000UL +
+                  Config::FIRST_READING_DELAY_MS;
+  emitEvent("status", "SESSION_RESUMED");
 }
 
 void stopSession() {
-  if (!sessionActive) {
-    return;
-  }
-  const time_t endTimestamp = time(nullptr);
-  char isoTimestamp[40] = {};
-  char endTime[7] = {};
-  if (!formatLocalTime(endTimestamp, isoTimestamp, sizeof(isoTimestamp),
-                       nullptr, 0, endTime, sizeof(endTime))) {
-    emitEvent("error", "SESSION_END_TIME_FORMAT_ERROR");
-    return;
-  }
-
+  if (!sessionActive) return;
   sessionActive = false;
-  clearSessionState();
-  char filename[128] = {};
-  char finalPath[132] = {};
-  snprintf(filename, sizeof(filename), "%s_%s_%s_%s.jsonl",
-           sessionStartDate, sessionStartTime, endTime, deviceId);
-  snprintf(finalPath, sizeof(finalPath), "/%s", filename);
-
-  const auto writeSessionEnd = [&](Print& output) {
-    output.print(F("{\"schema\":\"fermentlab.session.v1\",\"type\":\"session_end\",\"device_id\":\""));
-    output.print(deviceId);
-    output.print(F("\",\"session_id\":\""));
-    output.print(sessionId);
-    output.print(F("\",\"timestamp\":\""));
-    output.print(isoTimestamp);
-    output.print(F("\",\"epoch_s\":"));
-    output.print(static_cast<unsigned long>(endTimestamp));
-    output.print(F(",\"measurements\":"));
-    output.print(sequenceNumber);
-    output.print(F(",\"suggested_filename\":\""));
-    output.print(filename);
-    output.println(F("\"}"));
-  };
-  writeSessionEnd(Serial);
-  size_t savedBytes = 0;
-  if (sessionFileEnabled && sessionFile) {
-    writeSessionEnd(sessionFile);
-    sessionFile.flush();
-    savedBytes = sessionFile.size();
-    sessionFile.close();
-    Serial.flush();
-
-    if (!LittleFS.rename(activeFilePath, finalPath)) {
-      emitEvent("error", "SESSION_FILE_RENAME_FAILED");
-    } else {
-      Serial.print(F("{\"schema\":\"fermentlab.event.v1\",\"type\":\"file_saved\",\"device_id\":\""));
-      Serial.print(deviceId);
-      Serial.print(F("\",\"filename\":\""));
-      Serial.print(filename);
-      Serial.print(F("\",\"bytes\":"));
-      Serial.print(savedBytes);
-      Serial.println(F("}"));
-      dumpSavedFile(finalPath, filename);
-    }
+  Serial.print(F("{\"schema\":\"fermentlab.session.v1\",\"type\":\"session_end\",\"session_id\":\""));
+  Serial.print(currentTest.sessionId);
+  Serial.println(F("\"}"));
+  // La prova attiva si cancella solo dopo averla messa nell'archivio.
+  if (!currentTest.tracker.hasBaseline() || testStore.archive(currentTest)) {
+    testStore.clearActive();
   } else {
-    emitEvent("warning", "SESSION_FILE_SKIPPED");
-  }
-}
-
-void toggleSession() {
-  if (sessionActive) {
-    stopSession();
-  } else {
-    startSession();
+    emitEvent("error", "TEST_ARCHIVE_FAILED");
   }
 }
 
@@ -1700,117 +1227,29 @@ String webStatusJson() {
       timestamp >= Config::MIN_VALID_EPOCH &&
       formatLocalTime(timestamp, isoTimestamp, sizeof(isoTimestamp));
 
-  if (panicSafeMode) {
-    String json;
-    json.reserve(448);
-    json += F("{\"device_id\":\"");
-    json += deviceId;
-    json += F("\",\"board_profile\":\"");
-    json += Config::BOARD_PROFILE;
-    json += F("\",\"reset_reason\":\"");
-    json += resetReasonText(bootResetReason);
-    json += F("\",\"panic_safe_mode\":true");
-    json += F(",\"boot_crash_breadcrumb\":");
-    json += String(bootCrashBreadcrumb);
-    json += F(",\"boot_crash_breadcrumb_text\":\"");
-    json += crashBreadcrumbText(bootCrashBreadcrumb);
-    json += F("\",\"last_panic_breadcrumb\":");
-    json += String(lastPanicBreadcrumb);
-    json += F(",\"last_panic_breadcrumb_text\":\"");
-    json += crashBreadcrumbText(lastPanicBreadcrumb);
-    json += '"';
-    json += F(",\"measurement_enabled\":false");
-    json += F(",\"session_file_enabled\":");
-    json += sessionFileEnabled ? F("true") : F("false");
-    json += F(",\"session_active\":");
-    json += sessionActive ? F("true") : F("false");
-    json += F(",\"session_id\":");
-    if (sessionActive) {
-      appendJsonString(json, String(sessionId));
-    } else {
-      json += F("null");
-    }
-    json += F(",\"time_valid\":");
-    json += timeValid ? F("true") : F("false");
-    json += F(",\"timestamp\":");
-    if (timeValid) {
-      appendJsonString(json, String(isoTimestamp));
-    } else {
-      json += F("null");
-    }
-    json += F(",\"storage_ready\":");
-    json += storageReady ? F("true") : F("false");
-    json += F(",\"telemetry_queue_ready\":");
-    json += telemetryQueueReady ? F("true") : F("false");
-    json += F(",\"distance_sensor_ready\":");
-    json += distanceSensorReady ? F("true") : F("false");
-    json += F(",\"ambient_sensor_ready\":");
-    json += ambientSensorReady ? F("true") : F("false");
-    json += F(",\"dough_sensor_ready\":");
-    json += doughSensorReady ? F("true") : F("false");
-    json += F(",\"ip\":\"");
-    json += WiFi.localIP().toString();
-    json += F("\",\"uptime_s\":");
-    json += String(millis() / 1000UL);
-    json += F(",\"free_heap_bytes\":");
-    json += String(ESP.getFreeHeap());
-    appendFirmwareJson(json);
-    json += F("}");
-    return json;
-  }
-
   char lastMeasurementIso[40] = {};
   const bool lastMeasurementAvailable =
       lastMeasurementTimestamp >= Config::MIN_VALID_EPOCH &&
       formatLocalTime(lastMeasurementTimestamp, lastMeasurementIso,
                       sizeof(lastMeasurementIso));
-  uint32_t nextReadingSeconds = 0;
-  const uint32_t displayedReadingIntervalSeconds =
-      sessionActive ? sessionReadingIntervalSeconds
-                    : sessionConfigStore.draftReadingIntervalSeconds();
-  const uint32_t sessionReadingIntervalMs =
-      sessionReadingIntervalSeconds * 1000UL;
-  if (sessionActive) {
-    const uint32_t elapsedSinceReading = millis() - lastReadingMs;
-    const uint32_t remainingMs =
-        elapsedSinceReading >= sessionReadingIntervalMs
-            ? 0
-            : sessionReadingIntervalMs - elapsedSinceReading;
-    nextReadingSeconds = (remainingMs + 999UL) / 1000UL;
-  }
-
   String json;
-  json.reserve(1920);
+  json.reserve(1400);
   json += F("{\"device_id\":\"");
   json += deviceId;
   json += F("\",\"board_profile\":\"");
   json += Config::BOARD_PROFILE;
   json += F("\",\"reset_reason\":\"");
   json += resetReasonText(bootResetReason);
-  json += F("\",\"panic_safe_mode\":");
-  json += panicSafeMode ? F("true") : F("false");
-  json += F(",\"measurement_enabled\":");
-  json += panicSafeMode ? F("false") : F("true");
-  json += F(",\"crash_breadcrumb\":");
-  json += String(crashBreadcrumb);
-  json += F(",\"crash_breadcrumb_text\":\"");
-  json += crashBreadcrumbText(crashBreadcrumb);
-  json += F("\",\"boot_crash_breadcrumb\":");
-  json += String(bootCrashBreadcrumb);
-  json += F(",\"boot_crash_breadcrumb_text\":\"");
-  json += crashBreadcrumbText(bootCrashBreadcrumb);
-  json += F("\",\"last_panic_breadcrumb\":");
-  json += String(lastPanicBreadcrumb);
-  json += F(",\"last_panic_breadcrumb_text\":\"");
-  json += crashBreadcrumbText(lastPanicBreadcrumb);
-  json += F("\",\"free_heap_bytes\":");
+  json += F("\",\"safe_mode\":");
+  json += safeMode ? F("true") : F("false");
+  json += F(",\"free_heap_bytes\":");
   json += String(ESP.getFreeHeap());
   json += F(",\"session_active\":");
   json += sessionActive ? F("true") : F("false");
   json += F(",\"session_id\":");
   if (sessionActive) {
     json += '"';
-    json += sessionId;
+    json += currentTest.sessionId;
     json += '"';
   } else {
     json += F("null");
@@ -1829,8 +1268,6 @@ String webStatusJson() {
   json += storageReady ? F("true") : F("false");
   json += F(",\"telemetry_queue_ready\":");
   json += telemetryQueueReady ? F("true") : F("false");
-  json += F(",\"session_file_enabled\":");
-  json += sessionFileEnabled ? F("true") : F("false");
   json += F(",\"distance_sensor_ready\":");
   json += distanceSensorReady ? F("true") : F("false");
   json += F(",\"ambient_sensor_ready\":");
@@ -1860,45 +1297,14 @@ String webStatusJson() {
   json += F(",\"i2c_addresses\":\"");
   json += i2cAddressSummary;
   json += '"';
-  json += F(",\"recipe_config_ready\":");
-  json += recipeConfigReady ? F("true") : F("false");
-  json += F(",\"start_blocker\":");
-  if (sessionActive) {
-    json += F("null");
-  } else if (!storageReady) {
-    json += F("\"Memoria LittleFS non disponibile.\"");
-  } else if (!distanceSensorReady) {
-    json += F("\"Sensore VL53L0X non disponibile; nuovo tentativo automatico entro 15 secondi.\"");
-  } else if (!ambientSensorReady) {
-    json += F("\"Sensore SHT3x non disponibile; nuovo tentativo automatico entro 15 secondi.\"");
-  } else if (!doughSensorReady) {
-    json += F("\"Sensore DS18B20 su GPIO27 non disponibile; nuovo tentativo automatico entro 15 secondi.\"");
-  } else if (isnan(lastDoughTemperatureC)) {
-    json += F("\"Prima lettura DS18B20 ancora in corso.\"");
-  } else if (!recipeConfigReady) {
-    json += F("\"Configurazione impasto non disponibile in LittleFS.\"");
-  } else {
-    String recipeError;
-    if (!sessionConfigStore.draftValid(&recipeError)) {
-      appendJsonString(json, String("Prossimo impasto non valido: ") + recipeError);
-    } else if (!timeValid) {
-      json += F("\"Orologio non sincronizzato; attendere NTP.\"");
-    } else {
-      json += F("null");
-    }
-  }
   json += F(",\"ip\":\"");
   json += WiFi.localIP().toString();
   json += F("\",\"rssi_dbm\":");
   json += String(WiFi.RSSI());
   json += F(",\"uptime_s\":");
   json += String(millis() / 1000UL);
-  json += F(",\"reading_interval_s\":");
-  json += String(displayedReadingIntervalSeconds);
   json += F(",\"session_measurements\":");
-  json += String(sequenceNumber);
-  json += F(",\"next_reading_in_s\":");
-  json += sessionActive ? String(nextReadingSeconds) : String("null");
+  json += String(currentTest.sequence);
   json += F(",\"last_measurement_at\":");
   if (lastMeasurementAvailable) {
     json += '"';
@@ -1909,26 +1315,6 @@ String webStatusJson() {
   }
   json += F(",\"queue_records\":");
   json += String(telemetryQueueReady ? telemetryQueue.pendingRecords() : 0);
-  json += F(",\"queue_segments\":");
-  json += String(telemetryQueueReady ? telemetryQueue.segmentCount() : 0);
-  json += F(",\"queue_bytes\":");
-  json += String(telemetryQueueReady ? telemetryQueue.pendingBytes() : 0);
-  json += F(",\"draft_name\":");
-  if (recipeConfigReady) {
-    appendJsonString(json, sessionConfigStore.draftName());
-  } else {
-    json += F("null");
-  }
-  json += F(",\"draft_flours\":");
-  if (recipeConfigReady) {
-    appendJsonString(json, sessionConfigStore.draftFlourSummary());
-  } else {
-    json += F("null");
-  }
-  json += F(",\"draft_hydration_pct\":");
-  json += recipeConfigReady
-              ? jsonFloatValue(sessionConfigStore.draftHydrationPercent(), 1)
-              : String("null");
   appendFirmwareJson(json);
   json += '}';
   return json;
@@ -1946,7 +1332,7 @@ String saveDeviceSettingsFromWeb(const String& body) {
 String requestOtaCheckFromWeb() {
   otaUpdater.requestCheck();
   if (sessionActive) {
-    return F("{\"ok\":false,\"message\":\"Sessione attiva: l'aggiornamento si fa solo a sessione ferma.\"}");
+    return F("{\"ok\":false,\"message\":\"C'è una prova in corso: l'aggiornamento si fa quando finisce.\"}");
   }
   return F("{\"ok\":true,\"message\":\"Controllo aggiornamenti avviato.\"}");
 }
@@ -1963,24 +1349,12 @@ String webTestJson() {
   const FilteredDistance distance = acquireFilteredDistance();
 
   float correctedDistanceMm = NAN;
-  float doughHeightMm = NAN;
-  const char* distanceStatus = "INSUFFICIENT_READINGS";
-  if (!distanceSensorReady) {
-    distanceStatus = "VL53L0X_NOT_READY";
-  } else if (distance.available()) {
-    correctedDistanceMm =
-        calibratedExternalDistanceMm(static_cast<float>(distance.median));
-    if (!std::isfinite(correctedDistanceMm) ||
-        correctedDistanceMm < Config::CALIBRATED_MIN_MM ||
-        correctedDistanceMm > Config::CALIBRATED_MAX_MM) {
-      correctedDistanceMm = NAN;
-      distanceStatus = "OUTSIDE_CALIBRATED_RANGE";
-    } else {
-      distanceStatus = "OK";
-      doughHeightMm =
-          Config::SENSOR_TO_CONTAINER_BOTTOM_MM - correctedDistanceMm;
-    }
-  }
+  const float doughHeightMm = doughHeightFrom(distance, &correctedDistanceMm);
+  const char* distanceStatus =
+      !distanceSensorReady          ? "VL53L0X_NOT_READY"
+      : !distance.available()       ? "INSUFFICIENT_READINGS"
+      : std::isnan(doughHeightMm)   ? "OUTSIDE_CALIBRATED_RANGE"
+                                    : "OK";
 
   String json;
   json.reserve(416);
@@ -2016,12 +1390,146 @@ String webTestJson() {
   return json;
 }
 
-String toggleSessionFromWeb() {
-  if (!webToggleRequested) {
-    webToggleRequestedAtMs = millis();
+String webReply(bool ok, const char* message) {
+  JsonDocument doc;
+  doc["ok"] = ok;
+  doc["message"] = message;
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+void setNumber(JsonObject target, const char* key, float value) {
+  if (std::isfinite(value)) {
+    target[key] = std::round(value * 10.0f) / 10.0f;
+  } else {
+    target[key] = nullptr;
   }
-  webToggleRequested = true;
-  return F("{\"ok\":true,\"queued\":true}");
+}
+
+// Le parti comuni tra la prova in corso e quelle fatte.
+void describeTest(JsonObject out, const DoughTest& test, bool withCurve) {
+  const DoughTracker& tracker = test.tracker;
+  char text[160] = {};
+  out["id"] = test.startEpoch;
+  test.recipe.toJson(out["ricetta"].to<JsonObject>());
+  out["minuti"] = tracker.minutes();
+  tracker.result(text, sizeof(text));
+  out["risultato"] = text;  // il documento copia il testo
+  if (!withCurve) return;
+
+  JsonArray phases = out["fasi"].to<JsonArray>();
+  for (size_t i = 0; i < tracker.phaseTotal(); ++i) {
+    const PhaseSummary phase = tracker.phase(i);
+    JsonObject item = phases.add<JsonObject>();
+    item["frigo"] = phase.fridge;
+    item["da"] = phase.startMin;
+    item["a"] = phase.endMin;
+    setNumber(item, "crescita", phase.gainPct);
+    setNumber(item, "gradi", phase.doughTempC);
+  }
+  out["passo"] = tracker.curveStepMin();
+  JsonArray curve = out["curva"].to<JsonArray>();
+  for (size_t i = 0; i < tracker.curveSize(); ++i) {
+    const float growth = tracker.curveGrowth(i);
+    if (std::isfinite(growth)) {
+      curve.add(static_cast<int>(std::lround(growth)));
+    } else {
+      curve.add(nullptr);
+    }
+  }
+}
+
+String testJson() {
+  JsonDocument doc;
+  doc["attiva"] = sessionActive;
+  doc["versione"] = FirmwareInfo::VERSION;
+  if (startBlocker() != nullptr) {
+    doc["blocco"] = startBlocker();
+  } else {
+    doc["blocco"] = nullptr;
+  }
+  setNumber(doc.as<JsonObject>(), "impasto", currentDoughReading().temperatureC);
+  if (sessionActive) {
+    describeTest(doc["prova"].to<JsonObject>(), currentTest, true);
+    const DoughTracker& tracker = currentTest.tracker;
+    char text[160] = {};
+    tracker.sentence(text, sizeof(text));
+    doc["frase"] = text;
+    doc["frigo"] = tracker.inFridge();
+    if (tracker.hasBaseline()) {
+      doc["crescita"] = static_cast<int>(std::lround(tracker.growthPct()));
+    } else {
+      doc["crescita"] = nullptr;
+    }
+  } else {
+    testStore.recipe().toJson(doc["ricetta"].to<JsonObject>());
+  }
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+String pastTestsJson() {
+  JsonDocument doc;
+  JsonArray list = doc.to<JsonArray>();
+  testStore.forEach([&](const DoughTest& test) {
+    describeTest(list.add<JsonObject>(), test, false);
+  });
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+String pastTestJson(uint32_t id) {
+  std::unique_ptr<DoughTest> test(new DoughTest);
+  if (!testStore.load(id, *test)) return webReply(false, "Prova non trovata.");
+  JsonDocument doc;
+  describeTest(doc.to<JsonObject>(), *test, true);
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+String deletePastTest(uint32_t id) {
+  return testStore.remove(id) ? webReply(true, "Prova eliminata.")
+                              : webReply(false, "Prova non trovata.");
+}
+
+String saveRecipeFromWeb(const String& body) {
+  if (sessionActive) return webReply(false, "C'è già una prova in corso.");
+  JsonDocument doc;
+  Recipe recipe;
+  if (deserializeJson(doc, body) != DeserializationError::Ok ||
+      !recipe.fromJson(doc.as<JsonObjectConst>())) {
+    return webReply(false, "Ricontrolla i numeri della ricetta.");
+  }
+  return testStore.saveRecipe(recipe)
+             ? webReply(true, "Ricetta salvata.")
+             : webReply(false, "Non riesco a salvare la ricetta.");
+}
+
+// phoneEpoch: l'ora del telefono, usata solo se la scheda non ha Internet.
+String startFromWeb(uint32_t phoneEpoch) {
+  if (sessionActive) return webReply(false, "C'è già una prova in corso.");
+  if (startBlocker() != nullptr) return webReply(false, startBlocker());
+  if (time(nullptr) < Config::MIN_VALID_EPOCH) {
+    if (static_cast<time_t>(phoneEpoch) < Config::MIN_VALID_EPOCH) {
+      return webReply(false, "La scheda non sa che ore sono.");
+    }
+    const timeval now = {static_cast<time_t>(phoneEpoch), 0};
+    settimeofday(&now, nullptr);
+  }
+  startRequested = true;
+  webRequestAtMs = millis();
+  return webReply(true, "Prova avviata.");
+}
+
+String stopFromWeb() {
+  if (!sessionActive) return webReply(false, "Nessuna prova in corso.");
+  stopRequested = true;
+  webRequestAtMs = millis();
+  return webReply(true, "Prova finita.");
 }
 
 String forceInfluxFlushFromWeb() {
@@ -2035,98 +1543,6 @@ String forceInfluxFlushFromWeb() {
   return json;
 }
 
-String dumpInfluxQueueFromWeb() {
-  if (!telemetryQueueReady) {
-    return F("{\"ok\":false,\"message\":\"Coda persistente non pronta.\"}");
-  }
-
-  String json = F("{\"ok\":true,\"message\":\"Dati in coda recuperabili.\",\"segments\":[");
-  bool first = true;
-
-  File directory = LittleFS.open(Config::TELEMETRY_QUEUE_DIRECTORY);
-  if (!directory || !directory.isDirectory()) {
-    return F("{\"ok\":false,\"message\":\"Impossibile aprire la directory della coda.\"}");
-  }
-
-  for (File entry = directory.openNextFile(); entry;
-       entry = directory.openNextFile()) {
-    if (entry.isDirectory()) {
-      entry.close();
-      continue;
-    }
-    const String entryName = entry.name();
-    if (!entryName.startsWith("queue-") || !entryName.endsWith(".lp")) {
-      entry.close();
-      continue;
-    }
-
-    const String path = String(Config::TELEMETRY_QUEUE_DIRECTORY) + "/" + entryName;
-    File segment = LittleFS.open(path.c_str(), FILE_READ);
-    if (!segment) {
-      entry.close();
-      continue;
-    }
-
-    String content;
-    while (segment.available()) {
-      content += static_cast<char>(segment.read());
-    }
-    segment.close();
-    entry.close();
-    content.trim();
-    if (content.length() == 0) {
-      continue;
-    }
-
-    if (!first) {
-      json += ',';
-    }
-    first = false;
-
-    json += F("{\"path\":\"");
-    json += path;
-    json += F("\",\"content\":\"");
-    for (size_t index = 0; index < content.length(); ++index) {
-      const char c = content[index];
-      if (c == '"' || c == '\\') {
-        json += '\\';
-      }
-      json += c;
-    }
-    json += F("\"}");
-  }
-  directory.close();
-
-  json += F("],\"records\":");
-  json += String(telemetryQueue.pendingRecords());
-  json += F("}");
-  return json;
-}
-
-String configurationLockedJson() {
-  return F("{\"ok\":false,\"message\":\"Configurazione bloccata durante una sessione attiva.\"}");
-}
-
-String saveFloursFromWeb(const String& body) {
-  return sessionActive ? configurationLockedJson()
-                       : sessionConfigStore.saveFlours(body);
-}
-
-String savePresetsFromWeb(const String& body) {
-  return sessionActive ? configurationLockedJson()
-                       : sessionConfigStore.savePresets(body);
-}
-
-String saveDraftFromWeb(const String& body) {
-  return sessionActive ? configurationLockedJson()
-                       : sessionConfigStore.saveDraft(body);
-}
-
-String importConfigFromWeb(const String& body) {
-  return sessionActive ? configurationLockedJson()
-                       : sessionConfigStore.importBackup(body);
-}
-
 }  // namespace
 
 void setup() {
@@ -2134,19 +1550,17 @@ void setup() {
   delay(Config::STARTUP_UPLOAD_GRACE_MS);
 
   bootResetReason = esp_reset_reason();
-  bootCrashBreadcrumb = crashBreadcrumb;
-  panicSafeMode = bootResetReason == ESP_RST_PANIC;
-  panicQueueSkipReported = false;
-  panicSessionFileSkipReported = false;
-  panicMeasurementSkipReported = false;
-  sessionFileEnabled = !panicSafeMode;
-  if (panicSafeMode && bootCrashBreadcrumb != BREADCRUMB_IDLE) {
-    lastPanicBreadcrumb = bootCrashBreadcrumb;
+  if (crashMagic != CRASH_MAGIC) {
+    crashMagic = CRASH_MAGIC;
+    crashCount = 0;
   }
-  setCrashBreadcrumb(BREADCRUMB_IDLE);
-  if (panicSafeMode) {
-    emitEvent("warning", "PANIC_SAFE_MODE_ENABLED");
-  }
+  const bool crashed = bootResetReason == ESP_RST_PANIC ||
+                       bootResetReason == ESP_RST_INT_WDT ||
+                       bootResetReason == ESP_RST_TASK_WDT ||
+                       bootResetReason == ESP_RST_WDT;
+  crashCount = crashed ? crashCount + 1 : 0;
+  safeMode = crashCount >= CRASH_LIMIT;
+  if (crashed) emitEvent("warning", safeMode ? "SAFE_MODE" : "CRASH_RECOVERED");
 
   initializeStatusLed();
 
@@ -2159,10 +1573,7 @@ void setup() {
   emitEvent(storageReady ? "status" : "error",
             storageReady ? "LITTLEFS_READY" : "LITTLEFS_MOUNT_FAILED");
   if (storageReady) {
-    recipeConfigReady = sessionConfigStore.begin(LittleFS);
-    emitEvent(recipeConfigReady ? "status" : "error",
-              recipeConfigReady ? "RECIPE_CONFIG_READY"
-                                : "RECIPE_CONFIG_FAILED");
+    if (!testStore.begin(LittleFS)) emitEvent("error", "TEST_STORE_FAILED");
     telemetryQueueReady = telemetryQueue.begin(LittleFS);
     if (telemetryQueueReady) {
       influxUploader.begin(telemetryQueue, deviceSettings);
@@ -2170,7 +1581,7 @@ void setup() {
     emitEvent(telemetryQueueReady ? "status" : "error",
               telemetryQueueReady ? "TELEMETRY_QUEUE_READY"
                                   : "TELEMETRY_QUEUE_FAILED");
-    loadSessionStateIfAvailable();
+    sessionResumeAvailable = !safeMode && testStore.loadActive(currentTest);
   }
   setenv("TZ", Config::TIMEZONE, 1);
   tzset();
@@ -2187,16 +1598,21 @@ void setup() {
   doughSensorReady = initializeDoughSensor();
   lastSensorRetryMs = millis();
 
-  webInterface.configure(webStatusJson, webTestJson, toggleSessionFromWeb,
-                         forceInfluxFlushFromWeb, dumpInfluxQueueFromWeb);
-  webInterface.configureRecipes(
-      []() { return sessionConfigStore.floursJson(); }, saveFloursFromWeb,
-      []() { return sessionConfigStore.presetsJson(); }, savePresetsFromWeb,
-      []() { return sessionConfigStore.draftJson(); }, saveDraftFromWeb,
-      []() { return sessionConfigStore.backupJson(); }, importConfigFromWeb);
-  webInterface.configureDevice(
-      []() { return deviceSettings.toPublicJson(); }, saveDeviceSettingsFromWeb,
-      requestOtaCheckFromWeb);
+  WebHandlers handlers;
+  handlers.test = testJson;
+  handlers.pastTests = pastTestsJson;
+  handlers.pastTest = pastTestJson;
+  handlers.deletePastTest = deletePastTest;
+  handlers.saveRecipe = saveRecipeFromWeb;
+  handlers.start = startFromWeb;
+  handlers.stop = stopFromWeb;
+  handlers.status = webStatusJson;
+  handlers.probe = webTestJson;
+  handlers.flushQueue = forceInfluxFlushFromWeb;
+  handlers.settings = []() { return deviceSettings.toPublicJson(); };
+  handlers.saveSettings = saveDeviceSettingsFromWeb;
+  handlers.checkUpdate = requestOtaCheckFromWeb;
+  webInterface.configure(std::move(handlers));
 
   Serial.print(F("{\"schema\":\"fermentlab.event.v1\",\"type\":\"ready\",\"device_id\":\""));
   Serial.print(deviceId);
@@ -2215,7 +1631,7 @@ void setup() {
   Serial.print(F(",\"ds18b20_gpio\":"));
   Serial.print(Config::DS18B20_PIN);
   Serial.print(F(",\"interval_s\":"));
-  Serial.print(Config::DEFAULT_READING_INTERVAL_S);
+  Serial.print(Config::READING_INTERVAL_S);
   Serial.println(F("}"));
 }
 
@@ -2225,41 +1641,34 @@ void loop() {
   serviceDoughSensor();
   webInterface.tick();
 
-  if (webToggleRequested && millis() - webToggleRequestedAtMs >= 120UL) {
-    webToggleRequested = false;
-    toggleSession();
+  if ((startRequested || stopRequested) && millis() - webRequestAtMs >= 120UL) {
+    if (stopRequested) stopSession();
+    if (startRequested) startSession();
+    startRequested = false;
+    stopRequested = false;
   }
 
   if (!sessionActive && sessionResumeAvailable &&
-      time(nullptr) >= Config::MIN_VALID_EPOCH &&
-      distanceSensorReady && ambientSensorReady) {
+      time(nullptr) >= Config::MIN_VALID_EPOCH) {
     resumeSession();
   }
 
   if (sessionActive &&
-      millis() - lastReadingMs >= sessionReadingIntervalSeconds * 1000UL) {
-    if (panicSafeMode) {
-      if (!panicMeasurementSkipReported) {
-        emitEvent("warning", "PANIC_SAFE_MODE_MEASUREMENT_DISABLED");
-        panicMeasurementSkipReported = true;
-      }
-      lastReadingMs = millis();
-    } else {
-      emitMeasurement();
-      lastReadingMs = millis();
-    }
+      millis() - lastReadingMs >= Config::READING_INTERVAL_S * 1000UL) {
+    emitMeasurement();
+    lastReadingMs = millis();
   }
 
-  if (telemetryQueueReady && Config::INFLUX_UPLOAD_ENABLED) {
+  // Dieci minuti senza crash: i precedenti non contano piu'.
+  if (crashCount > 0 && !safeMode && millis() > 600000UL) crashCount = 0;
+
+  if (telemetryQueueReady) {
     const InfluxUploadEvent uploadEvent = influxUploader.tick();
     if (uploadEvent == InfluxUploadEvent::Sent) {
-      influxFailureActive = false;
       emitEvent("status", "INFLUX_BATCH_SENT");
     } else if (uploadEvent == InfluxUploadEvent::Failed) {
-      influxFailureActive = true;
       emitEvent("error", "INFLUX_SEND_FAILED");
     } else if (uploadEvent == InfluxUploadEvent::ConfigurationMissing) {
-      influxFailureActive = true;
       emitEvent("error", "INFLUX_CONFIGURATION_MISSING");
     }
   }
@@ -2271,7 +1680,7 @@ void loop() {
     const bool networkReady = WiFi.status() == WL_CONNECTED &&
                               time(nullptr) >= Config::MIN_VALID_EPOCH;
     const bool idle = !sessionActive && !sessionResumeAvailable &&
-                      !webToggleRequested && !panicSafeMode;
+                      !startRequested && !safeMode;
     otaUpdater.service(networkReady, idle, deviceSettings.otaAutomatic());
   }
   updateStatusLed();

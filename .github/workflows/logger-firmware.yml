@@ -59,8 +59,15 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "release=$([[ -n "$version" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
+  logic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prova la logica della lievitazione
+        run: ${{ env.PROJECT_DIR }}/test/run.sh
+
   build:
-    needs: version
+    needs: [version, logic]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

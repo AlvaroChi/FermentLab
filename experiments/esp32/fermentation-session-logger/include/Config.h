@@ -114,11 +114,10 @@ constexpr size_t DISTANCE_CALIBRATION_COUNT =
 constexpr float CALIBRATED_MIN_MM = 10.0f;
 constexpr float CALIBRATED_MAX_MM = 148.0f;
 
-// The interval is selected in the session draft and then frozen at START.
-// Existing configurations without the field continue to use the default.
-constexpr uint32_t DEFAULT_READING_INTERVAL_S = 10;
-constexpr uint32_t MIN_READING_INTERVAL_S = 5;
-constexpr uint32_t MAX_READING_INTERVAL_S = 24 * 60 * 60;
+// L'impasto si muove in ore: una misura ogni due minuti basta e lascia posto a
+// oltre due giorni di arretrato se in frigo il Wi-Fi non arriva.
+constexpr uint32_t READING_INTERVAL_S = 120;
+constexpr uint32_t FIRST_READING_DELAY_MS = 10000;
 constexpr uint32_t WIFI_TIMEOUT_MS = 20000;
 constexpr uint32_t WIFI_RETRY_INITIAL_MS = 5000;
 constexpr uint32_t WIFI_RETRY_MAX_MS = 60000;
@@ -129,26 +128,18 @@ constexpr time_t MIN_VALID_EPOCH = 1704067200;  // 2024-01-01 UTC
 // HTTP response. Small segments bound RAM use and limit retransmission after
 // a reset. Presence in this directory is the record's "not sent" state.
 constexpr char TELEMETRY_QUEUE_DIRECTORY[] = "/influx-queue";
-constexpr char SESSION_RESUME_FILE[] = "/session-resume.json";
-constexpr uint32_t SESSION_STATE_SAVE_INTERVAL = 10;
 constexpr size_t TELEMETRY_SEGMENT_MAX_BYTES = 12 * 1024;
 constexpr uint32_t INFLUX_HTTP_TIMEOUT_MS = 1200;
 constexpr uint32_t INFLUX_RETRY_INITIAL_MS = 5000;
 constexpr uint32_t INFLUX_RETRY_MAX_MS = 5 * 60 * 1000UL;
 constexpr uint32_t INFLUX_SUCCESS_PAUSE_MS = 250;
-constexpr bool INFLUX_UPLOAD_ENABLED = true;
+// Spazio che la coda InfluxDB lascia sempre libero per prova e archivio.
+constexpr size_t STORAGE_RESERVE_BYTES = 200 * 1024;
 
-// Recipe data is changed only from the local configuration page. Each file is
-// replaced atomically so a power loss cannot leave the only copy truncated.
-// LittleFS offset of the default.csv table used before the OTA layout.
-constexpr uint32_t LEGACY_FS_PARTITION_ADDRESS = 0x290000;
-
-constexpr char RECIPE_CONFIG_DIRECTORY[] = "/recipe-config";
-constexpr char FLOURS_FILE[] = "/recipe-config/flours.json";
-constexpr char PRESETS_FILE[] = "/recipe-config/presets.json";
-constexpr char SESSION_DRAFT_FILE[] = "/recipe-config/session-draft.json";
-constexpr size_t CONFIG_DOCUMENT_MAX_BYTES = 32 * 1024;
-constexpr size_t CONFIG_BACKUP_MAX_BYTES = 64 * 1024;
+constexpr char ACTIVE_TEST_FILE[] = "/prova-attiva.bin";
+constexpr char RECIPE_FILE[] = "/ricetta.bin";
+constexpr char PAST_TESTS_DIRECTORY[] = "/prove";
+constexpr size_t PAST_TESTS_MAX = 30;
 
 constexpr uint16_t WEB_SERVER_PORT = 80;
 constexpr char WEB_HOSTNAME[] = "fermentlab";
@@ -165,7 +156,6 @@ constexpr uint32_t WEB_SERVER_RETRY_INTERVAL_MS = 1000;
 // The optical bottom reading is deliberately not used because the curved or
 // reflective empty vessel produced position-dependent results.
 constexpr float SENSOR_TO_CONTAINER_BOTTOM_MM = 148.0f;
-constexpr float CONTAINER_CROSS_SECTION_CM2 = 0.0f;
 
 constexpr char TIMEZONE[] = "CET-1CEST,M3.5.0/2,M10.5.0/3";
 constexpr char NTP_SERVER_1[] = "pool.ntp.org";
