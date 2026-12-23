@@ -1,12 +1,8 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <DallasTemperature.h>
 #include <LittleFS.h>
-#include <OneWire.h>
 #include <Preferences.h>
-#include <VL53L0X.h>
 #include <WiFi.h>
-#include <Wire.h>
 #include <esp_partition.h>
 #include <esp_system.h>
 #include <sys/time.h>
@@ -14,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <utility>
 #include <time.h>
@@ -21,9 +18,11 @@
 #include "Config.h"
 #include "DeviceSettings.h"
 #include "FirmwareInfo.h"
+#include "GlassSensors.h"
 #include "InfluxUploader.h"
 #include "OtaUpdater.h"
 #include "PersistentQueue.h"
+#include "Rtc.h"
 #include "TelemetryRecord.h"
 #include "TestStore.h"
 #include "WebInterface.h"
@@ -33,28 +32,24 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 
 namespace {
 
-VL53L0X distanceSensor;
-OneWire doughOneWire(Config::DS18B20_PIN);
-DallasTemperature doughSensor(&doughOneWire);
-DeviceAddress doughSensorAddress = {};
-bool distanceSensorReady = false;
-bool ambientSensorReady = false;
-bool doughSensorReady = false;
-bool doughConversionPending = false;
-uint32_t doughConversionStartedMs = 0;
-float lastDoughTemperatureC = NAN;
-uint8_t ambientSensorAddress = Config::SHT3X_DEFAULT_I2C_ADDRESS;
+GlassSensors sensors;
 
-// La prova in corso. Viene riscritta su flash a ogni misura, cosi' un blackout
-// o un reset non la perdono: si riparte da dov'era.
-bool sessionActive = false;
-DoughTest currentTest;
+// Ogni vaso ha la sua prova, indipendente dalle altre. Viene riscritta su
+// flash a ogni misura, cosi' un blackout o un reset non la perdono.
+struct Glass {
+  bool active = false;
+  bool resumeAvailable = false;
+  DoughTest test;
+};
+Glass glasses[Config::MAX_GLASSES];
 TestStore testStore;
-bool startRequested = false;
-bool stopRequested = false;
+// Richieste della pagina web, un bit per vaso. Le esegue loop().
+uint8_t startRequested = 0;
+uint8_t stopRequested = 0;
 uint32_t webRequestAtMs = 0;
 uint32_t lastReadingMs = 0;
 time_t lastMeasurementTimestamp = 0;
+bool rtcPresent = false;
 
 char deviceId[32] = {};
 bool storageReady = false;
@@ -79,15 +74,6 @@ uint32_t wifiAttemptStartedMs = 0;
 uint32_t nextWifiAttemptMs = 0;
 uint32_t wifiRetryDelayMs = Config::WIFI_RETRY_INITIAL_MS;
 size_t wifiCredentialIndex = 0;
-uint32_t lastSensorRetryMs = 0;
-uint8_t i2cDeviceCount = 0;
-uint8_t i2cScanErrors = 0;
-int i2cSdaLevel = HIGH;
-int i2cSclLevel = HIGH;
-bool i2cBusValid = false;
-bool i2cDistancePresent = false;
-bool i2cAmbientPresent = false;
-char i2cAddressSummary[192] = "non ancora scansionato";
 bool statusLedAvailable = false;
 bool statusLedOn = false;
 uint8_t statusLedRed = 0;
@@ -101,7 +87,6 @@ constexpr uint32_t CRASH_LIMIT = 3;
 RTC_NOINIT_ATTR uint32_t crashMagic;
 RTC_NOINIT_ATTR uint32_t crashCount;
 bool safeMode = false;
-bool sessionResumeAvailable = false;
 
 enum class StatusLedPattern : uint8_t {
   Off,
@@ -117,63 +102,6 @@ struct StatusLedState {
   uint8_t red;
   uint8_t green;
   uint8_t blue;
-};
-
-enum class DistanceInvalidReason : uint8_t {
-  None,
-  Timeout,
-  I2cError,
-  DeviceStatus,
-  OutOfRange,
-};
-
-struct DistanceMeasurement {
-  uint16_t millimeters = 0;
-  DistanceInvalidReason invalidReason = DistanceInvalidReason::None;
-
-  bool valid() const {
-    return invalidReason == DistanceInvalidReason::None;
-  }
-};
-
-struct FilteredDistance {
-  uint16_t values[Config::FILTER_SAMPLE_COUNT] = {};
-  size_t validCount = 0;
-  size_t attempts = 0;
-  uint16_t minimum = 0;
-  uint16_t median = 0;
-  uint16_t maximum = 0;
-  float mean = NAN;
-
-  bool available() const {
-    return validCount >= Config::MIN_VALID_SAMPLES;
-  }
-};
-
-enum class AmbientStatus : uint8_t {
-  Ok,
-  SensorNotReady,
-  CommandError,
-  ReadError,
-  CrcError,
-};
-
-struct AmbientReading {
-  float temperatureC = NAN;
-  float humidityPercent = NAN;
-  AmbientStatus status = AmbientStatus::SensorNotReady;
-};
-
-enum class DoughStatus : uint8_t {
-  Ok,
-  SensorNotReady,
-  ConversionPending,
-  ReadError,
-};
-
-struct DoughReading {
-  float temperatureC = NAN;
-  DoughStatus status = DoughStatus::SensorNotReady;
 };
 
 const char* resetReasonText(esp_reset_reason_t reason) {
@@ -288,14 +216,26 @@ bool patternLevel(StatusLedPattern pattern, uint32_t nowMs) {
   return false;
 }
 
+bool anyActive() {
+  return std::any_of(std::begin(glasses), std::end(glasses),
+                     [](const Glass& glass) { return glass.active; });
+}
+
 StatusLedState currentStatusLedState() {
   // In frigo il Wi-Fi puo' sparire e il NAS puo' essere spento: non sono
   // errori. Rosso solo se la prova e' davvero in pericolo.
-  const bool errorActive = !storageReady || !distanceSensorReady || safeMode;
+  bool found = false;
+  bool activeBlind = false;
+  for (size_t g = 0; g < sensors.count(); ++g) {
+    const bool sees = sensors.heightSensor(g) != HeightSensor::Missing;
+    found = found || sees;
+    activeBlind = activeBlind || (glasses[g].active && !sees);
+  }
+  const bool errorActive = !storageReady || !found || activeBlind || safeMode;
   if (errorActive) {
     return {StatusLedPattern::FastBlink, 24, 0, 0};
   }
-  if (sessionActive) {
+  if (anyActive()) {
     return {StatusLedPattern::SlowBlink, 24, 7, 0};
   }
   return {StatusLedPattern::Heartbeat, 0, 10, 24};
@@ -344,386 +284,6 @@ bool mountLittleFsSafely() {
   }
   if (preferencesReady) preferences.end();
   return mounted;
-}
-
-void scanI2cBus() {
-  i2cDeviceCount = 0;
-  i2cScanErrors = 0;
-  i2cBusValid = false;
-  i2cDistancePresent = false;
-  i2cAmbientPresent = false;
-  i2cAddressSummary[0] = '\0';
-  i2cSdaLevel = digitalRead(Config::SDA_PIN);
-  i2cSclLevel = digitalRead(Config::SCL_PIN);
-
-  // A low idle line indicates a short, missing pull-up or a peripheral holding
-  // the bus. Avoid 126 pointless transactions in that condition.
-  if (i2cSdaLevel == HIGH && i2cSclLevel == HIGH) {
-    for (uint8_t address = 1; address < 127; ++address) {
-      Wire.beginTransmission(address);
-      const uint8_t result = Wire.endTransmission();
-      if (result == 0) {
-        ++i2cDeviceCount;
-        if (address == Config::VL53L0X_I2C_ADDRESS) {
-          i2cDistancePresent = true;
-        }
-        if (address == Config::SHT3X_DEFAULT_I2C_ADDRESS ||
-            address == Config::SHT3X_ALTERNATE_I2C_ADDRESS) {
-          i2cAmbientPresent = true;
-        }
-        const size_t used = strlen(i2cAddressSummary);
-        if (used + 8 < sizeof(i2cAddressSummary)) {
-          snprintf(i2cAddressSummary + used,
-                   sizeof(i2cAddressSummary) - used, "%s0x%02X",
-                   used == 0 ? "" : ", ", address);
-        }
-      } else if (result != 2) {
-        ++i2cScanErrors;
-      }
-      if ((address & 0x0F) == 0) yield();
-    }
-  }
-  i2cSdaLevel = digitalRead(Config::SDA_PIN);
-  i2cSclLevel = digitalRead(Config::SCL_PIN);
-  i2cBusValid = i2cSdaLevel == HIGH && i2cSclLevel == HIGH &&
-                i2cScanErrors == 0 && i2cDeviceCount <= 16;
-  if (!i2cBusValid) {
-    i2cDeviceCount = 0;
-    i2cDistancePresent = false;
-    i2cAmbientPresent = false;
-    snprintf(i2cAddressSummary, sizeof(i2cAddressSummary),
-             "bus bloccato o risposta anomala");
-  } else if (i2cAddressSummary[0] == '\0') {
-    snprintf(i2cAddressSummary, sizeof(i2cAddressSummary), "nessuno");
-  }
-
-  Serial.print(F("{\"schema\":\"fermentlab.event.v1\",\"type\":\"i2c_scan\",\"device_id\":\""));
-  Serial.print(deviceId);
-  Serial.print(F("\",\"frequency_hz\":"));
-  Serial.print(Config::I2C_FREQUENCY_HZ);
-  Serial.print(F(",\"sda_gpio\":"));
-  Serial.print(Config::SDA_PIN);
-  Serial.print(F(",\"sda_level\":"));
-  Serial.print(i2cSdaLevel);
-  Serial.print(F(",\"scl_gpio\":"));
-  Serial.print(Config::SCL_PIN);
-  Serial.print(F(",\"scl_level\":"));
-  Serial.print(i2cSclLevel);
-  Serial.print(F(",\"device_count\":"));
-  Serial.print(i2cDeviceCount);
-  Serial.print(F(",\"bus_valid\":"));
-  Serial.print(i2cBusValid ? F("true") : F("false"));
-  Serial.print(F(",\"scan_errors\":"));
-  Serial.print(i2cScanErrors);
-  Serial.print(F(",\"addresses\":\""));
-  Serial.print(i2cAddressSummary);
-  Serial.println(F("\"}"));
-}
-
-bool i2cDevicePresent(uint8_t address) {
-  if (!i2cBusValid) return false;
-  Wire.beginTransmission(address);
-  return Wire.endTransmission() == 0;
-}
-
-bool initializeDistanceSensor() {
-  if (!i2cDevicePresent(Config::VL53L0X_I2C_ADDRESS)) {
-    emitEvent("error", "VL53L0X_NOT_FOUND");
-    return false;
-  }
-
-  distanceSensor.setTimeout(Config::SENSOR_TIMEOUT_MS);
-  if (!distanceSensor.init(true) ||
-      !distanceSensor.setSignalRateLimit(Config::SIGNAL_RATE_LIMIT_MCPS) ||
-      !distanceSensor.setMeasurementTimingBudget(
-          Config::TIMING_BUDGET_MS * 1000UL)) {
-    emitEvent("error", "VL53L0X_INIT_FAILED");
-    return false;
-  }
-  distanceSensor.startContinuous();
-  emitEvent("status", "VL53L0X_READY");
-  return true;
-}
-
-uint32_t measurementTimeoutMs() {
-  const uint32_t derived =
-      Config::TIMING_BUDGET_MS + Config::TIMEOUT_MARGIN_MS;
-  return std::max(derived, static_cast<uint32_t>(Config::SENSOR_TIMEOUT_MS));
-}
-
-DistanceMeasurement readDistanceMeasurement() {
-  DistanceMeasurement measurement;
-  const uint32_t startedAt = millis();
-
-  while (true) {
-    const uint8_t interruptStatus =
-        distanceSensor.readReg(VL53L0X::RESULT_INTERRUPT_STATUS);
-    if (distanceSensor.last_status != 0) {
-      measurement.invalidReason = DistanceInvalidReason::I2cError;
-      return measurement;
-    }
-    if ((interruptStatus & 0x07) != 0) {
-      break;
-    }
-    if (millis() - startedAt >= measurementTimeoutMs()) {
-      measurement.invalidReason = DistanceInvalidReason::Timeout;
-      return measurement;
-    }
-    delay(1);
-  }
-
-  const uint8_t rawRangeStatus =
-      distanceSensor.readReg(VL53L0X::RESULT_RANGE_STATUS);
-  if (distanceSensor.last_status != 0) {
-    measurement.invalidReason = DistanceInvalidReason::I2cError;
-    return measurement;
-  }
-  const uint8_t deviceStatus = (rawRangeStatus & 0x78) >> 3;
-
-  measurement.millimeters =
-      distanceSensor.readReg16Bit(VL53L0X::RESULT_RANGE_STATUS + 10);
-  const bool rangeReadOk = distanceSensor.last_status == 0;
-  distanceSensor.writeReg(VL53L0X::SYSTEM_INTERRUPT_CLEAR, 0x01);
-
-  if (!rangeReadOk || distanceSensor.last_status != 0) {
-    measurement.invalidReason = DistanceInvalidReason::I2cError;
-  } else if (deviceStatus != Config::DEVICE_STATUS_RANGE_COMPLETE) {
-    measurement.invalidReason = DistanceInvalidReason::DeviceStatus;
-  } else if (measurement.millimeters < Config::MIN_SENSOR_RANGE_MM ||
-             measurement.millimeters > Config::MAX_SENSOR_RANGE_MM ||
-             measurement.millimeters >= 8190) {
-    measurement.invalidReason = DistanceInvalidReason::OutOfRange;
-  }
-  return measurement;
-}
-
-void warmUpDistanceSensor() {
-  if (!distanceSensorReady) {
-    return;
-  }
-  for (size_t index = 0; index < Config::WARMUP_READINGS; ++index) {
-    (void)readDistanceMeasurement();
-    delay(Config::SAMPLE_DELAY_MS);
-  }
-}
-
-FilteredDistance acquireFilteredDistance() {
-  FilteredDistance result;
-  if (!distanceSensorReady) {
-    return result;
-  }
-
-  while (result.validCount < Config::FILTER_SAMPLE_COUNT &&
-         result.attempts < Config::MAX_SAMPLE_ATTEMPTS) {
-    const DistanceMeasurement measurement = readDistanceMeasurement();
-    ++result.attempts;
-    if (measurement.valid()) {
-      result.values[result.validCount++] = measurement.millimeters;
-    }
-    if (result.validCount < Config::FILTER_SAMPLE_COUNT) {
-      delay(Config::SAMPLE_DELAY_MS);
-    }
-  }
-  if (!result.available()) {
-    return result;
-  }
-
-  std::sort(result.values, result.values + result.validCount);
-  result.minimum = result.values[0];
-  result.median = result.values[result.validCount / 2];
-  result.maximum = result.values[result.validCount - 1];
-  uint32_t sum = 0;
-  for (size_t index = 0; index < result.validCount; ++index) {
-    sum += result.values[index];
-  }
-  result.mean =
-      static_cast<float>(sum) / static_cast<float>(result.validCount);
-  return result;
-}
-
-bool sendSht3xCommand(uint16_t command) {
-  Wire.beginTransmission(ambientSensorAddress);
-  Wire.write(static_cast<uint8_t>(command >> 8));
-  Wire.write(static_cast<uint8_t>(command & 0xFF));
-  return Wire.endTransmission() == 0;
-}
-
-bool initializeAmbientSensor() {
-  constexpr uint8_t addresses[] = {
-      Config::SHT3X_DEFAULT_I2C_ADDRESS,
-      Config::SHT3X_ALTERNATE_I2C_ADDRESS,
-  };
-  for (const uint8_t address : addresses) {
-    if (!i2cDevicePresent(address)) {
-      continue;
-    }
-    ambientSensorAddress = address;
-    if (!sendSht3xCommand(0x30A2)) {
-      continue;
-    }
-    delay(2);
-    emitEvent("status", "SHT3X_READY");
-    return true;
-  }
-  emitEvent("error", "SHT3X_NOT_FOUND");
-  return false;
-}
-
-uint8_t sht3xCrc(const uint8_t* data, size_t length) {
-  uint8_t crc = 0xFF;
-  for (size_t index = 0; index < length; ++index) {
-    crc ^= data[index];
-    for (uint8_t bit = 0; bit < 8; ++bit) {
-      crc = (crc & 0x80) != 0
-                ? static_cast<uint8_t>((crc << 1) ^ 0x31)
-                : static_cast<uint8_t>(crc << 1);
-    }
-  }
-  return crc;
-}
-
-AmbientReading readAmbientMeasurement() {
-  AmbientReading reading;
-  if (!ambientSensorReady) {
-    return reading;
-  }
-  if (!sendSht3xCommand(0x2400)) {
-    reading.status = AmbientStatus::CommandError;
-    return reading;
-  }
-  delay(Config::SHT3X_MEASUREMENT_DELAY_MS);
-
-  constexpr uint8_t byteCount = 6;
-  uint8_t data[byteCount] = {};
-  const size_t received = Wire.requestFrom(
-      ambientSensorAddress, byteCount, static_cast<uint8_t>(true));
-  if (received != byteCount) {
-    while (Wire.available() > 0) {
-      (void)Wire.read();
-    }
-    reading.status = AmbientStatus::ReadError;
-    return reading;
-  }
-  for (uint8_t index = 0; index < byteCount; ++index) {
-    data[index] = static_cast<uint8_t>(Wire.read());
-  }
-  if (sht3xCrc(data, 2) != data[2] ||
-      sht3xCrc(data + 3, 2) != data[5]) {
-    reading.status = AmbientStatus::CrcError;
-    return reading;
-  }
-
-  const uint16_t rawTemperature =
-      static_cast<uint16_t>((data[0] << 8) | data[1]);
-  const uint16_t rawHumidity =
-      static_cast<uint16_t>((data[3] << 8) | data[4]);
-  reading.temperatureC =
-      -45.0f + 175.0f * static_cast<float>(rawTemperature) / 65535.0f;
-  reading.humidityPercent =
-      100.0f * static_cast<float>(rawHumidity) / 65535.0f;
-  reading.status = AmbientStatus::Ok;
-  return reading;
-}
-
-const char* ambientStatusText(AmbientStatus status) {
-  switch (status) {
-    case AmbientStatus::Ok:
-      return "OK";
-    case AmbientStatus::SensorNotReady:
-      return "SHT3X_NOT_READY";
-    case AmbientStatus::CommandError:
-      return "SHT3X_COMMAND_ERROR";
-    case AmbientStatus::ReadError:
-      return "SHT3X_READ_ERROR";
-    case AmbientStatus::CrcError:
-      return "SHT3X_CRC_ERROR";
-  }
-  return "SHT3X_UNKNOWN_ERROR";
-}
-
-void startDoughConversion() {
-  if (!doughSensorReady) {
-    return;
-  }
-  doughSensor.requestTemperaturesByAddress(doughSensorAddress);
-  doughConversionStartedMs = millis();
-  doughConversionPending = true;
-}
-
-bool initializeDoughSensor() {
-  doughSensor.begin();
-  doughSensor.setWaitForConversion(false);
-  if (doughSensor.getDeviceCount() == 0 ||
-      !doughSensor.getAddress(doughSensorAddress, 0) ||
-      !doughSensor.validAddress(doughSensorAddress) ||
-      !doughSensor.validFamily(doughSensorAddress)) {
-    doughSensorReady = false;
-    doughConversionPending = false;
-    lastDoughTemperatureC = NAN;
-    emitEvent("error", "DS18B20_NOT_FOUND");
-    return false;
-  }
-
-  doughSensor.setResolution(doughSensorAddress,
-                            Config::DS18B20_RESOLUTION_BITS);
-  doughSensorReady = true;
-  lastDoughTemperatureC = NAN;
-  startDoughConversion();
-  emitEvent("status", "DS18B20_READY");
-  return true;
-}
-
-void serviceDoughSensor() {
-  if (!doughSensorReady) {
-    return;
-  }
-  if (!doughConversionPending) {
-    startDoughConversion();
-    return;
-  }
-  if (millis() - doughConversionStartedMs < Config::DS18B20_CONVERSION_MS) {
-    return;
-  }
-
-  const float temperatureC = doughSensor.getTempC(doughSensorAddress);
-  doughConversionPending = false;
-  if (temperatureC == DEVICE_DISCONNECTED_C || isnan(temperatureC) ||
-      temperatureC < -55.0f || temperatureC > 125.0f) {
-    doughSensorReady = false;
-    lastDoughTemperatureC = NAN;
-    emitEvent("error", "DS18B20_LOST");
-    return;
-  }
-  lastDoughTemperatureC = temperatureC;
-  startDoughConversion();
-}
-
-DoughReading currentDoughReading() {
-  DoughReading reading;
-  if (!doughSensorReady) {
-    return reading;
-  }
-  if (isnan(lastDoughTemperatureC)) {
-    reading.status = DoughStatus::ConversionPending;
-    return reading;
-  }
-  reading.temperatureC = lastDoughTemperatureC;
-  reading.status = DoughStatus::Ok;
-  return reading;
-}
-
-const char* doughStatusText(DoughStatus status) {
-  switch (status) {
-    case DoughStatus::Ok:
-      return "OK";
-    case DoughStatus::SensorNotReady:
-      return "DS18B20_NOT_READY";
-    case DoughStatus::ConversionPending:
-      return "DS18B20_CONVERSION_PENDING";
-    case DoughStatus::ReadError:
-      return "DS18B20_READ_ERROR";
-  }
-  return "DS18B20_UNKNOWN_ERROR";
 }
 
 void initializeDeviceId() {
@@ -856,6 +416,7 @@ void serviceConnectivity() {
     }
     if (!ntpReadyReported && time(nullptr) >= Config::MIN_VALID_EPOCH) {
       emitEvent("status", "NTP_SYNCHRONIZED");
+      rtcPresent = rtcWrite(time(nullptr));
       ntpReadyReported = true;
     }
     return;
@@ -937,81 +498,6 @@ bool formatLocalTime(time_t timestamp, char* iso, size_t isoSize,
   return true;
 }
 
-void serviceSensorRecovery() {
-  const uint32_t now = millis();
-  if (now - lastSensorRetryMs < Config::SENSOR_RETRY_INTERVAL_MS) {
-    return;
-  }
-  lastSensorRetryMs = now;
-  scanI2cBus();
-
-  if (distanceSensorReady && !i2cDistancePresent) {
-    distanceSensorReady = false;
-    emitEvent("error", "VL53L0X_LOST");
-  }
-  if (ambientSensorReady && !i2cAmbientPresent) {
-    ambientSensorReady = false;
-    emitEvent("error", "SHT3X_LOST");
-  }
-
-  if (!distanceSensorReady && i2cBusValid) {
-    distanceSensorReady = initializeDistanceSensor();
-    if (distanceSensorReady) {
-      warmUpDistanceSensor();
-      emitEvent("status", "VL53L0X_RECOVERED");
-    }
-  }
-  if (!ambientSensorReady && i2cBusValid) {
-    ambientSensorReady = initializeAmbientSensor();
-    if (ambientSensorReady) {
-      emitEvent("status", "SHT3X_RECOVERED");
-    }
-  }
-  if (!doughSensorReady && initializeDoughSensor()) {
-    emitEvent("status", "DS18B20_RECOVERED");
-  }
-}
-
-float calibratedExternalDistanceMm(float rawMedianMm) {
-  if (!std::isfinite(rawMedianMm) ||
-      Config::DISTANCE_CALIBRATION_COUNT < 2 ||
-      rawMedianMm < Config::DISTANCE_CALIBRATION[0].rawMedianMm ||
-      rawMedianMm > Config::DISTANCE_CALIBRATION[
-                        Config::DISTANCE_CALIBRATION_COUNT - 1]
-                        .rawMedianMm) {
-    return NAN;
-  }
-
-  for (size_t index = 1; index < Config::DISTANCE_CALIBRATION_COUNT;
-       ++index) {
-    const auto& lower = Config::DISTANCE_CALIBRATION[index - 1];
-    const auto& upper = Config::DISTANCE_CALIBRATION[index];
-    if (rawMedianMm <= upper.rawMedianMm) {
-      const float fraction =
-          (rawMedianMm - lower.rawMedianMm) /
-          (upper.rawMedianMm - lower.rawMedianMm);
-      return lower.externalDistanceMm +
-             fraction * (upper.externalDistanceMm -
-                         lower.externalDistanceMm);
-    }
-  }
-  return NAN;
-}
-
-// Distanza calibrata -> altezza dell'impasto; NAN se fuori dal campo valido.
-float doughHeightFrom(const FilteredDistance& distance, float* distanceMm) {
-  *distanceMm = NAN;
-  if (!distance.available()) return NAN;
-  const float corrected =
-      calibratedExternalDistanceMm(static_cast<float>(distance.median));
-  if (!std::isfinite(corrected) || corrected < Config::CALIBRATED_MIN_MM ||
-      corrected > Config::CALIBRATED_MAX_MM) {
-    return NAN;
-  }
-  *distanceMm = corrected;
-  return Config::SENSOR_TO_CONTAINER_BOTTOM_MM - corrected;
-}
-
 // L'archivio su InfluxDB e' facoltativo. Se non e' configurato non si accoda
 // nulla, e un NAS spento a lungo non puo' riempire la memoria della prova.
 bool telemetryWanted() {
@@ -1021,59 +507,56 @@ bool telemetryWanted() {
              Config::STORAGE_RESERVE_BYTES;
 }
 
-void emitMeasurement() {
-  const DoughReading dough = currentDoughReading();
-  const AmbientReading ambient = readAmbientMeasurement();
-  const FilteredDistance distance = acquireFilteredDistance();
-  float distanceMm = NAN;
-  const float heightMm = doughHeightFrom(distance, &distanceMm);
+void measureGlass(size_t index) {
+  DoughTest& test = glasses[index].test;
+  const GlassReading reading = sensors.read(index);
 
   // Il tempo viene dall'orologio, non da millis(): resta giusto dopo un reset.
   const time_t now = time(nullptr);
   const uint32_t elapsedS =
-      now > static_cast<time_t>(currentTest.startEpoch)
-          ? static_cast<uint32_t>(now - currentTest.startEpoch)
+      now > static_cast<time_t>(test.startEpoch)
+          ? static_cast<uint32_t>(now - test.startEpoch)
           : 0;
-  const uint32_t sequence = currentTest.sequence++;
-  currentTest.tracker.add(elapsedS / 60, heightMm, dough.temperatureC,
-                          ambient.temperatureC);
-  if (!testStore.saveActive(currentTest)) {
-    emitEvent("error", "TEST_SAVE_FAILED");
-  }
+  const uint32_t sequence = test.sequence++;
+  test.tracker.add(elapsedS / 60, reading.heightMm, reading.doughC,
+                   reading.ambientC);
+  if (!testStore.saveActive(test)) emitEvent("error", "TEST_SAVE_FAILED");
 
   Serial.print(F("{\"schema\":\"fermentlab.measurement.v1\",\"type\":\"measurement\",\"session_id\":\""));
-  Serial.print(currentTest.sessionId);
-  Serial.print(F("\",\"sequence\":"));
+  Serial.print(test.sessionId);
+  Serial.print(F("\",\"vessel\":"));
+  Serial.print(index + 1);
+  Serial.print(F(",\"sequence\":"));
   Serial.print(sequence);
   Serial.print(F(",\"elapsed_ms\":"));
   Serial.print(elapsedS * 1000UL);
   Serial.print(F(",\"ambient_temperature_c\":"));
-  printJsonFloat(Serial, ambient.temperatureC);
+  printJsonFloat(Serial, reading.ambientC);
   Serial.print(F(",\"dough_temperature_c\":"));
-  printJsonFloat(Serial, dough.temperatureC);
+  printJsonFloat(Serial, reading.doughC);
   Serial.print(F(",\"dough_height_mm\":"));
-  printJsonFloat(Serial, heightMm);
+  printJsonFloat(Serial, reading.heightMm);
   Serial.println(F("}"));
 
   if (telemetryWanted()) {
     // La ricetta parte con la prima misura e non allo START, dove le scritture
     // su LittleFS facevano resettare la scheda.
     if (sequence == 0 &&
-        !telemetryQueue.enqueue(
-            recipeToInfluxLineProtocol(deviceId, currentTest))) {
+        !telemetryQueue.enqueue(recipeToInfluxLineProtocol(deviceId, test))) {
       emitEvent("error", "RECIPE_QUEUE_WRITE_FAILED");
     }
     TelemetryRecord record;
     record.deviceId = deviceId;
-    record.sessionId = currentTest.sessionId;
+    record.sessionId = test.sessionId;
+    record.glass = index;
     record.sequence = sequence;
     record.timestamp = now;
     record.elapsedMs = elapsedS * 1000UL;
-    record.doughTemperatureC = dough.temperatureC;
-    record.ambientTemperatureC = ambient.temperatureC;
-    record.humidityPercent = ambient.humidityPercent;
-    record.distanceMm = distanceMm;
-    record.doughHeightMm = heightMm;
+    record.doughTemperatureC = reading.doughC;
+    record.ambientTemperatureC = reading.ambientC;
+    record.humidityPercent = reading.humidityPct;
+    record.distanceMm = reading.distanceMm;
+    record.doughHeightMm = reading.heightMm;
     if (!telemetryQueue.enqueue(toInfluxLineProtocol(record))) {
       emitEvent("error", "TELEMETRY_QUEUE_WRITE_FAILED");
     }
@@ -1081,243 +564,165 @@ void emitMeasurement() {
   lastMeasurementTimestamp = now;
 }
 
-const char* startBlocker() {
+void measureActiveGlasses() {
+  // Da qui in poi le sonde restano abbinate ai vasi come sono adesso.
+  sensors.keepProbeAssignment();
+  for (size_t g = 0; g < Config::MAX_GLASSES; ++g) {
+    if (glasses[g].active) measureGlass(g);
+  }
+}
+
+// Fa arrivare la prossima misura tra pochi secondi, dal ciclo normale.
+void measureSoon() {
+  lastReadingMs = millis() - Config::READING_INTERVAL_S * 1000UL +
+                  Config::FIRST_READING_DELAY_MS;
+}
+
+const char* boardBlocker() {
   if (safeMode) {
     return "La scheda si è riavviata troppe volte. Staccala dalla corrente e riattaccala.";
   }
   if (!storageReady) return "La memoria della scheda non risponde.";
-  if (!distanceSensorReady) {
-    return "Non trovo il sensore di altezza. Controlla il cavo.";
+  return nullptr;
+}
+
+const char* glassBlocker(size_t index) {
+  if (boardBlocker() != nullptr) return boardBlocker();
+  if (index >= sensors.count()) return "Questo vaso non c'è.";
+  if (sensors.heightSensor(index) == HeightSensor::Missing) {
+    return "Non trovo il sensore di altezza di questo vaso. Controlla il cavo.";
   }
   return nullptr;
 }
 
-void startSession() {
-  if (sessionActive || startBlocker() != nullptr) return;
-  const time_t now = time(nullptr);
+void startGlass(size_t index, time_t now) {
+  Glass& glass = glasses[index];
+  if (glass.active || glassBlocker(index) != nullptr) return;
   char iso[40] = {};
   char date[9] = {};
   char clock[7] = {};
-  if (now < Config::MIN_VALID_EPOCH ||
-      !formatLocalTime(now, iso, sizeof(iso), date, sizeof(date), clock,
+  if (!formatLocalTime(now, iso, sizeof(iso), date, sizeof(date), clock,
                        sizeof(clock))) {
-    emitEvent("error", "SESSION_REJECTED_TIME_UNAVAILABLE");
     return;
   }
-  currentTest.begin(testStore.recipe(), static_cast<uint32_t>(now));
-  snprintf(currentTest.sessionId, sizeof(currentTest.sessionId), "%s-%s-%s",
-           date, clock, deviceId);
-  sessionResumeAvailable = false;
-  sessionActive = true;
-  // Niente scritture su flash qui (vedi README, "Da non toccare"). La prima
-  // misura arriva dopo pochi secondi, dal ciclo normale.
-  lastReadingMs = millis() - Config::READING_INTERVAL_S * 1000UL +
-                  Config::FIRST_READING_DELAY_MS;
+  glass.test.begin(index, testStore.recipe(index), static_cast<uint32_t>(now));
+  snprintf(glass.test.sessionId, sizeof(glass.test.sessionId), "%s-%s-%s-V%u",
+           date, clock, deviceId, static_cast<unsigned>(index + 1));
+  glass.resumeAvailable = false;
+  glass.active = true;
+  // Niente scritture su flash qui (vedi README, "Da non toccare").
   Serial.print(F("{\"schema\":\"fermentlab.session.v1\",\"type\":\"session_start\",\"session_id\":\""));
-  Serial.print(currentTest.sessionId);
+  Serial.print(glass.test.sessionId);
   Serial.println(F("\"}"));
 }
 
-void resumeSession() {
-  sessionResumeAvailable = false;
-  sessionActive = true;
-  lastReadingMs = millis() - Config::READING_INTERVAL_S * 1000UL +
-                  Config::FIRST_READING_DELAY_MS;
-  emitEvent("status", "SESSION_RESUMED");
-}
-
-void stopSession() {
-  if (!sessionActive) return;
-  sessionActive = false;
+void stopGlass(size_t index) {
+  Glass& glass = glasses[index];
+  if (!glass.active) return;
+  glass.active = false;
   Serial.print(F("{\"schema\":\"fermentlab.session.v1\",\"type\":\"session_end\",\"session_id\":\""));
-  Serial.print(currentTest.sessionId);
+  Serial.print(glass.test.sessionId);
   Serial.println(F("\"}"));
   // La prova attiva si cancella solo dopo averla messa nell'archivio.
-  if (!currentTest.tracker.hasBaseline() || testStore.archive(currentTest)) {
-    testStore.clearActive();
+  if (!glass.test.tracker.hasBaseline() || testStore.archive(glass.test)) {
+    testStore.clearActive(index);
   } else {
     emitEvent("error", "TEST_ARCHIVE_FAILED");
   }
 }
 
-String jsonFloatValue(float value, uint8_t decimals = 3) {
-  return isnan(value) || isinf(value) ? String("null")
-                                      : String(value,
-                                               static_cast<unsigned int>(decimals));
-}
+void serviceTests() {
+  if ((startRequested || stopRequested) && millis() - webRequestAtMs >= 120UL) {
+    const time_t now = time(nullptr);  // la stessa ora per chi parte insieme
+    for (size_t g = 0; g < Config::MAX_GLASSES; ++g) {
+      if (stopRequested & (1U << g)) stopGlass(g);
+      if (startRequested & (1U << g)) startGlass(g, now);
+    }
+    if (startRequested) measureSoon();
+    startRequested = 0;
+    stopRequested = 0;
+  }
 
-void appendJsonString(String& output, const String& value) {
-  output += '"';
-  for (size_t index = 0; index < value.length(); ++index) {
-    const char c = value[index];
-    if (c == '"' || c == '\\') output += '\\';
-    if (c == '\n' || c == '\r') {
-      output += ' ';
-    } else {
-      output += c;
+  if (time(nullptr) >= Config::MIN_VALID_EPOCH) {
+    for (Glass& glass : glasses) {
+      if (!glass.resumeAvailable) continue;
+      glass.resumeAvailable = false;
+      glass.active = true;
+      measureSoon();
+      emitEvent("status", "SESSION_RESUMED");
     }
   }
-  output += '"';
+
+  if (anyActive() &&
+      millis() - lastReadingMs >= Config::READING_INTERVAL_S * 1000UL) {
+    measureActiveGlasses();
+    lastReadingMs = millis();
+  }
 }
 
-void appendTimeOrNull(String& json, time_t timestamp) {
+void setTime(JsonObject out, const char* key, time_t timestamp) {
   char iso[40] = {};
   if (timestamp >= Config::MIN_VALID_EPOCH &&
       formatLocalTime(timestamp, iso, sizeof(iso))) {
-    appendJsonString(json, String(iso));
+    out[key] = iso;
   } else {
-    json += F("null");
+    out[key] = nullptr;
   }
 }
 
-void appendFirmwareJson(String& json) {
-  json += F(",\"firmware_version\":");
-  appendJsonString(json, String(FirmwareInfo::VERSION));
-  json += F(",\"firmware_build\":");
-  appendJsonString(json, String(FirmwareInfo::BUILD));
-  json += F(",\"firmware_install_method\":");
-  appendJsonString(json, otaUpdater.installMethod());
-  json += F(",\"firmware_installed_at\":");
-  appendTimeOrNull(json, otaUpdater.installedAt());
-  json += F(",\"firmware_previous_version\":");
-  if (otaUpdater.previousVersion().length() > 0) {
-    appendJsonString(json, otaUpdater.previousVersion());
+void setText(JsonObject out, const char* key, const String& text) {
+  if (text.length() > 0) {
+    out[key] = text;
   } else {
-    json += F("null");
+    out[key] = nullptr;
   }
-  json += F(",\"firmware_pending_verify\":");
-  json += otaUpdater.pendingVerify() ? F("true") : F("false");
-  json += F(",\"ota_auto\":");
-  json += deviceSettings.otaAutomatic() && !otaUpdater.developmentBuild()
-              ? F("true")
-              : F("false");
-  json += F(",\"ota_development_build\":");
-  json += otaUpdater.developmentBuild() ? F("true") : F("false");
-  json += F(",\"ota_check_pending\":");
-  json += otaUpdater.manualPending() ? F("true") : F("false");
-  json += F(",\"ota_last_check_at\":");
-  appendTimeOrNull(json, otaUpdater.lastCheckAt());
-  json += F(",\"ota_last_result\":");
-  if (otaUpdater.lastResult().length() > 0) {
-    appendJsonString(json, otaUpdater.lastResult());
-  } else {
-    json += F("null");
-  }
-  json += F(",\"ota_latest_version\":");
-  if (otaUpdater.latestVersion().length() > 0) {
-    appendJsonString(json, otaUpdater.latestVersion());
-  } else {
-    json += F("null");
-  }
-  json += F(",\"wifi_ssid\":");
-  appendJsonString(json, WiFi.status() == WL_CONNECTED ? WiFi.SSID()
-                                                       : String());
-  json += F(",\"setup_ap_active\":");
-  json += setupApActive ? F("true") : F("false");
-  json += F(",\"setup_ap_ssid\":");
-  appendJsonString(json, setupApActive ? String(setupApSsid) : String());
-  json += F(",\"influx_configured\":");
-  json += deviceSettings.anyInfluxConfigured() ? F("true") : F("false");
+}
+
+String toText(const JsonDocument& doc) {
+  String out;
+  serializeJson(doc, out);
+  return out;
 }
 
 String webStatusJson() {
-  const time_t timestamp = time(nullptr);
-  char isoTimestamp[40] = {};
-  const bool timeValid =
-      timestamp >= Config::MIN_VALID_EPOCH &&
-      formatLocalTime(timestamp, isoTimestamp, sizeof(isoTimestamp));
+  JsonDocument doc;
+  JsonObject out = doc.to<JsonObject>();
+  out["device_id"] = deviceId;
+  out["board_profile"] = Config::BOARD_PROFILE;
+  out["reset_reason"] = resetReasonText(bootResetReason);
+  out["safe_mode"] = safeMode;
+  out["free_heap_bytes"] = ESP.getFreeHeap();
+  out["uptime_s"] = millis() / 1000UL;
+  setTime(out, "timestamp", time(nullptr));
+  setTime(out, "last_measurement_at", lastMeasurementTimestamp);
+  out["rtc_present"] = rtcPresent;
+  out["storage_ready"] = storageReady;
+  out["session_active"] = anyActive();
+  out["mux_present"] = sensors.muxPresent();
+  out["sda_gpio"] = sensors.sdaPin();
+  out["scl_gpio"] = sensors.sclPin();
+  out["probe_gpio"] = sensors.probePin();
+  out["ip"] = WiFi.localIP().toString();
+  out["rssi_dbm"] = WiFi.RSSI();
+  out["wifi_ssid"] = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String();
+  out["setup_ap_active"] = setupApActive;
+  out["setup_ap_ssid"] = setupApActive ? setupApSsid : "";
+  out["influx_configured"] = deviceSettings.anyInfluxConfigured();
+  out["queue_records"] = telemetryQueueReady ? telemetryQueue.pendingRecords() : 0;
 
-  char lastMeasurementIso[40] = {};
-  const bool lastMeasurementAvailable =
-      lastMeasurementTimestamp >= Config::MIN_VALID_EPOCH &&
-      formatLocalTime(lastMeasurementTimestamp, lastMeasurementIso,
-                      sizeof(lastMeasurementIso));
-  String json;
-  json.reserve(1400);
-  json += F("{\"device_id\":\"");
-  json += deviceId;
-  json += F("\",\"board_profile\":\"");
-  json += Config::BOARD_PROFILE;
-  json += F("\",\"reset_reason\":\"");
-  json += resetReasonText(bootResetReason);
-  json += F("\",\"safe_mode\":");
-  json += safeMode ? F("true") : F("false");
-  json += F(",\"free_heap_bytes\":");
-  json += String(ESP.getFreeHeap());
-  json += F(",\"session_active\":");
-  json += sessionActive ? F("true") : F("false");
-  json += F(",\"session_id\":");
-  if (sessionActive) {
-    json += '"';
-    json += currentTest.sessionId;
-    json += '"';
-  } else {
-    json += F("null");
-  }
-  json += F(",\"timestamp\":");
-  if (timeValid) {
-    json += '"';
-    json += isoTimestamp;
-    json += '"';
-  } else {
-    json += F("null");
-  }
-  json += F(",\"time_valid\":");
-  json += timeValid ? F("true") : F("false");
-  json += F(",\"storage_ready\":");
-  json += storageReady ? F("true") : F("false");
-  json += F(",\"telemetry_queue_ready\":");
-  json += telemetryQueueReady ? F("true") : F("false");
-  json += F(",\"distance_sensor_ready\":");
-  json += distanceSensorReady ? F("true") : F("false");
-  json += F(",\"ambient_sensor_ready\":");
-  json += ambientSensorReady ? F("true") : F("false");
-  const DoughReading dough = currentDoughReading();
-  json += F(",\"dough_sensor_ready\":");
-  json += doughSensorReady ? F("true") : F("false");
-  json += F(",\"dough_sensor_gpio\":");
-  json += String(Config::DS18B20_PIN);
-  json += F(",\"dough_temperature_c\":");
-  json += jsonFloatValue(dough.temperatureC);
-  json += F(",\"dough_status\":\"");
-  json += doughStatusText(dough.status);
-  json += '"';
-  json += F(",\"i2c_frequency_hz\":");
-  json += String(Config::I2C_FREQUENCY_HZ);
-  json += F(",\"i2c_sda_level\":");
-  json += String(i2cSdaLevel);
-  json += F(",\"i2c_scl_level\":");
-  json += String(i2cSclLevel);
-  json += F(",\"i2c_device_count\":");
-  json += String(i2cDeviceCount);
-  json += F(",\"i2c_bus_valid\":");
-  json += i2cBusValid ? F("true") : F("false");
-  json += F(",\"i2c_scan_errors\":");
-  json += String(i2cScanErrors);
-  json += F(",\"i2c_addresses\":\"");
-  json += i2cAddressSummary;
-  json += '"';
-  json += F(",\"ip\":\"");
-  json += WiFi.localIP().toString();
-  json += F("\",\"rssi_dbm\":");
-  json += String(WiFi.RSSI());
-  json += F(",\"uptime_s\":");
-  json += String(millis() / 1000UL);
-  json += F(",\"session_measurements\":");
-  json += String(currentTest.sequence);
-  json += F(",\"last_measurement_at\":");
-  if (lastMeasurementAvailable) {
-    json += '"';
-    json += lastMeasurementIso;
-    json += '"';
-  } else {
-    json += F("null");
-  }
-  json += F(",\"queue_records\":");
-  json += String(telemetryQueueReady ? telemetryQueue.pendingRecords() : 0);
-  appendFirmwareJson(json);
-  json += '}';
-  return json;
+  out["firmware_version"] = FirmwareInfo::VERSION;
+  out["firmware_build"] = FirmwareInfo::BUILD;
+  out["firmware_install_method"] = otaUpdater.installMethod();
+  setTime(out, "firmware_installed_at", otaUpdater.installedAt());
+  setText(out, "firmware_previous_version", otaUpdater.previousVersion());
+  out["firmware_pending_verify"] = otaUpdater.pendingVerify();
+  out["ota_auto"] = deviceSettings.otaAutomatic() && !otaUpdater.developmentBuild();
+  out["ota_development_build"] = otaUpdater.developmentBuild();
+  out["ota_check_pending"] = otaUpdater.manualPending();
+  setTime(out, "ota_last_check_at", otaUpdater.lastCheckAt());
+  setText(out, "ota_last_result", otaUpdater.lastResult());
+  setText(out, "ota_latest_version", otaUpdater.latestVersion());
+  return toText(doc);
 }
 
 String saveDeviceSettingsFromWeb(const String& body) {
@@ -1331,63 +736,10 @@ String saveDeviceSettingsFromWeb(const String& body) {
 
 String requestOtaCheckFromWeb() {
   otaUpdater.requestCheck();
-  if (sessionActive) {
+  if (anyActive()) {
     return F("{\"ok\":false,\"message\":\"C'è una prova in corso: l'aggiornamento si fa quando finisce.\"}");
   }
   return F("{\"ok\":true,\"message\":\"Controllo aggiornamenti avviato.\"}");
-}
-
-String webTestJson() {
-  showOneShotReadingLed();
-  const time_t timestamp = time(nullptr);
-  char isoTimestamp[40] = {};
-  const bool timeValid =
-      timestamp >= Config::MIN_VALID_EPOCH &&
-      formatLocalTime(timestamp, isoTimestamp, sizeof(isoTimestamp));
-  const DoughReading dough = currentDoughReading();
-  const AmbientReading ambient = readAmbientMeasurement();
-  const FilteredDistance distance = acquireFilteredDistance();
-
-  float correctedDistanceMm = NAN;
-  const float doughHeightMm = doughHeightFrom(distance, &correctedDistanceMm);
-  const char* distanceStatus =
-      !distanceSensorReady          ? "VL53L0X_NOT_READY"
-      : !distance.available()       ? "INSUFFICIENT_READINGS"
-      : std::isnan(doughHeightMm)   ? "OUTSIDE_CALIBRATED_RANGE"
-                                    : "OK";
-
-  String json;
-  json.reserve(416);
-  json += F("{\"timestamp\":");
-  if (timeValid) {
-    json += '"';
-    json += isoTimestamp;
-    json += '"';
-  } else {
-    json += F("null");
-  }
-  json += F(",\"dough_temperature_c\":");
-  json += jsonFloatValue(dough.temperatureC);
-  json += F(",\"dough_status\":\"");
-  json += doughStatusText(dough.status);
-  json += '"';
-  json += F(",\"ambient_temperature_c\":");
-  json += jsonFloatValue(ambient.temperatureC);
-  json += F(",\"humidity_pct\":");
-  json += jsonFloatValue(ambient.humidityPercent);
-  json += F(",\"ambient_status\":\"");
-  json += ambientStatusText(ambient.status);
-  json += F("\",\"distance_raw_median_mm\":");
-  json += distance.available() ? String(distance.median) : String("null");
-  json += F(",\"distance_corrected_mm\":");
-  json += jsonFloatValue(correctedDistanceMm);
-  json += F(",\"dough_height_mm\":");
-  json += jsonFloatValue(doughHeightMm);
-  json += F(",\"distance_status\":\"");
-  json += distanceStatus;
-  json += F("\"}");
-  updateStatusLed();
-  return json;
 }
 
 String webReply(bool ok, const char* message) {
@@ -1411,7 +763,9 @@ void setNumber(JsonObject target, const char* key, float value) {
 void describeTest(JsonObject out, const DoughTest& test, bool withCurve) {
   const DoughTracker& tracker = test.tracker;
   char text[160] = {};
-  out["id"] = test.startEpoch;
+  out["id"] = test.id();
+  out["inizio"] = test.startEpoch;
+  out["vaso"] = test.glass + 1;
   test.recipe.toJson(out["ricetta"].to<JsonObject>());
   out["minuti"] = tracker.minutes();
   tracker.result(text, sizeof(text));
@@ -1440,34 +794,88 @@ void describeTest(JsonObject out, const DoughTest& test, bool withCurve) {
   }
 }
 
-String testJson() {
+// Tutti i vasi in un colpo: la pagina passa dall'uno all'altro senza aspettare.
+String glassesJson() {
   JsonDocument doc;
-  doc["attiva"] = sessionActive;
   doc["versione"] = FirmwareInfo::VERSION;
-  if (startBlocker() != nullptr) {
-    doc["blocco"] = startBlocker();
-  } else {
-    doc["blocco"] = nullptr;
-  }
-  setNumber(doc.as<JsonObject>(), "impasto", currentDoughReading().temperatureC);
-  if (sessionActive) {
-    describeTest(doc["prova"].to<JsonObject>(), currentTest, true);
-    const DoughTracker& tracker = currentTest.tracker;
+  JsonArray list = doc["vasi"].to<JsonArray>();
+  for (size_t g = 0; g < sensors.count(); ++g) {
+    const Glass& glass = glasses[g];
+    JsonObject item = list.add<JsonObject>();
+    item["vaso"] = g + 1;
+    item["attiva"] = glass.active;
+    item["tarato"] = sensors.tared(g);
+    setNumber(item, "impasto", sensors.doughTemperature(g));
+    if (!glass.active) {
+      if (glassBlocker(g) != nullptr) {
+        item["blocco"] = glassBlocker(g);
+      } else {
+        item["blocco"] = nullptr;
+      }
+      item["riprende"] = glass.resumeAvailable;
+      testStore.recipe(g).toJson(item["ricetta"].to<JsonObject>());
+      continue;
+    }
+    describeTest(item["prova"].to<JsonObject>(), glass.test, true);
+    const DoughTracker& tracker = glass.test.tracker;
     char text[160] = {};
     tracker.sentence(text, sizeof(text));
-    doc["frase"] = text;
-    doc["frigo"] = tracker.inFridge();
+    item["frase"] = text;
+    item["frigo"] = tracker.inFridge();
     if (tracker.hasBaseline()) {
-      doc["crescita"] = static_cast<int>(std::lround(tracker.growthPct()));
+      item["crescita"] = static_cast<int>(std::lround(tracker.growthPct()));
     } else {
-      doc["crescita"] = nullptr;
+      item["crescita"] = nullptr;
     }
-  } else {
-    testStore.recipe().toJson(doc["ricetta"].to<JsonObject>());
   }
-  String out;
-  serializeJson(doc, out);
-  return out;
+  return toText(doc);
+}
+
+// Misura dal vivo di tutti i vasi, per tarare e abbinare le sonde.
+String sensorsJson() {
+  showOneShotReadingLed();
+  JsonDocument doc;
+  JsonArray list = doc["vasi"].to<JsonArray>();
+  for (size_t g = 0; g < sensors.count(); ++g) {
+    const GlassReading reading = sensors.read(g);
+    JsonObject item = list.add<JsonObject>();
+    const HeightSensor type = sensors.heightSensor(g);
+    item["sensore"] = type == HeightSensor::VL53L4CD_  ? "VL53L4CD"
+                      : type == HeightSensor::VL53L0X_ ? "VL53L0X"
+                                                       : "";
+    item["attiva"] = glasses[g].active;
+    item["tarato"] = sensors.tared(g);
+    setNumber(item, "altezza", reading.heightMm);
+    setNumber(item, "distanza", reading.distanceMm);
+    setNumber(item, "ambiente", reading.ambientC);
+    setNumber(item, "umidita", reading.humidityPct);
+    item["sonda"] = sensors.probeOf(g);
+  }
+  JsonArray probes = doc["sonde"].to<JsonArray>();
+  for (size_t p = 0; p < sensors.probeCount(); ++p) {
+    setNumber(probes.add<JsonObject>(), "gradi", sensors.probeTemperature(p));
+  }
+  doc["abbinate"] = sensors.probesConfirmed();
+  updateStatusLed();
+  return toText(doc);
+}
+
+// glass: numero del vaso come lo vede la persona, da 1.
+String tareFromWeb(uint32_t glass) {
+  if (glass < 1 || glass > sensors.count()) return webReply(false, "Questo vaso non c'è.");
+  if (glasses[glass - 1].active) {
+    return webReply(false, "C'è una prova in corso in questo vaso.");
+  }
+  return sensors.tare(glass - 1)
+             ? webReply(true, "Vaso tarato.")
+             : webReply(false, "Tara non riuscita: vaso vuoto, un foglio di carta sul fondo e il sensore al suo posto.");
+}
+
+String assignProbeFromWeb(uint32_t glass, uint32_t probe) {
+  if (anyActive()) return webReply(false, "Prima finisci le prove in corso.");
+  return glass >= 1 && sensors.assignProbe(glass - 1, probe)
+             ? webReply(true, "Sonda abbinata.")
+             : webReply(false, "Non riesco ad abbinare la sonda.");
 }
 
 String pastTestsJson() {
@@ -1481,7 +889,7 @@ String pastTestsJson() {
   return out;
 }
 
-String pastTestJson(uint32_t id) {
+String pastTestJson(uint64_t id) {
   std::unique_ptr<DoughTest> test(new DoughTest);
   if (!testStore.load(id, *test)) return webReply(false, "Prova non trovata.");
   JsonDocument doc;
@@ -1491,43 +899,60 @@ String pastTestJson(uint32_t id) {
   return out;
 }
 
-String deletePastTest(uint32_t id) {
+String deletePastTest(uint64_t id) {
   return testStore.remove(id) ? webReply(true, "Prova eliminata.")
                               : webReply(false, "Prova non trovata.");
 }
 
-String saveRecipeFromWeb(const String& body) {
-  if (sessionActive) return webReply(false, "C'è già una prova in corso.");
+String saveRecipeFromWeb(uint32_t glass, const String& body) {
+  if (glass < 1 || glass > sensors.count()) return webReply(false, "Questo vaso non c'è.");
+  if (glasses[glass - 1].active) {
+    return webReply(false, "C'è già una prova in corso in questo vaso.");
+  }
   JsonDocument doc;
   Recipe recipe;
   if (deserializeJson(doc, body) != DeserializationError::Ok ||
       !recipe.fromJson(doc.as<JsonObjectConst>())) {
     return webReply(false, "Ricontrolla i numeri della ricetta.");
   }
-  return testStore.saveRecipe(recipe)
+  return testStore.saveRecipe(glass - 1, recipe)
              ? webReply(true, "Ricetta salvata.")
              : webReply(false, "Non riesco a salvare la ricetta.");
 }
 
-// phoneEpoch: l'ora del telefono, usata solo se la scheda non ha Internet.
-String startFromWeb(uint32_t phoneEpoch) {
-  if (sessionActive) return webReply(false, "C'è già una prova in corso.");
-  if (startBlocker() != nullptr) return webReply(false, startBlocker());
+// mask: bit 0 = vaso 1, bit 1 = vaso 2, bit 2 = vaso 3. O partono tutti o
+// nessuno. phoneEpoch: l'ora del telefono, usata solo se la scheda non la sa.
+String startFromWeb(uint32_t mask, uint32_t phoneEpoch) {
+  if (mask == 0 || mask >= (1U << Config::MAX_GLASSES)) {
+    return webReply(false, "Scegli almeno un vaso.");
+  }
+  for (size_t g = 0; g < Config::MAX_GLASSES; ++g) {
+    if (!(mask & (1U << g))) continue;
+    const char* reason = glasses[g].active || glasses[g].resumeAvailable
+                             ? "c'è già una prova in corso."
+                             : glassBlocker(g);
+    if (reason != nullptr) {
+      return webReply(false, ("Vaso " + String(g + 1) + ": " + reason).c_str());
+    }
+  }
   if (time(nullptr) < Config::MIN_VALID_EPOCH) {
     if (static_cast<time_t>(phoneEpoch) < Config::MIN_VALID_EPOCH) {
       return webReply(false, "La scheda non sa che ore sono.");
     }
     const timeval now = {static_cast<time_t>(phoneEpoch), 0};
     settimeofday(&now, nullptr);
+    rtcPresent = rtcWrite(now.tv_sec);
   }
-  startRequested = true;
+  startRequested = static_cast<uint8_t>(mask);
   webRequestAtMs = millis();
-  return webReply(true, "Prova avviata.");
+  return webReply(true, "Avviato.");
 }
 
-String stopFromWeb() {
-  if (!sessionActive) return webReply(false, "Nessuna prova in corso.");
-  stopRequested = true;
+String stopFromWeb(uint32_t glass) {
+  if (glass < 1 || glass > Config::MAX_GLASSES || !glasses[glass - 1].active) {
+    return webReply(false, "Nessuna prova in corso in questo vaso.");
+  }
+  stopRequested |= static_cast<uint8_t>(1U << (glass - 1));
   webRequestAtMs = millis();
   return webReply(true, "Prova finita.");
 }
@@ -1581,25 +1006,26 @@ void setup() {
     emitEvent(telemetryQueueReady ? "status" : "error",
               telemetryQueueReady ? "TELEMETRY_QUEUE_READY"
                                   : "TELEMETRY_QUEUE_FAILED");
-    sessionResumeAvailable = !safeMode && testStore.loadActive(currentTest);
+    for (size_t g = 0; g < Config::MAX_GLASSES; ++g) {
+      glasses[g].resumeAvailable =
+          !safeMode && testStore.loadActive(g, glasses[g].test);
+      if (glasses[g].resumeAvailable) sensors.requireGlasses(g + 1);
+    }
   }
   setenv("TZ", Config::TIMEZONE, 1);
   tzset();
 
-  Wire.begin(Config::SDA_PIN, Config::SCL_PIN);
-  Wire.setClock(Config::I2C_FREQUENCY_HZ);
-  Wire.setTimeOut(Config::I2C_TRANSACTION_TIMEOUT_MS);
-  delay(100);
-  scanI2cBus();
-
-  distanceSensorReady = initializeDistanceSensor();
-  warmUpDistanceSensor();
-  ambientSensorReady = initializeAmbientSensor();
-  doughSensorReady = initializeDoughSensor();
-  lastSensorRetryMs = millis();
+  sensors.begin();
+  time_t rtcTime = 0;
+  if (rtcRead(rtcTime)) {
+    rtcPresent = true;
+    const timeval now = {rtcTime, 0};
+    settimeofday(&now, nullptr);
+    emitEvent("status", "TIME_FROM_RTC");
+  }
 
   WebHandlers handlers;
-  handlers.test = testJson;
+  handlers.glasses = glassesJson;
   handlers.pastTests = pastTestsJson;
   handlers.pastTest = pastTestJson;
   handlers.deletePastTest = deletePastTest;
@@ -1607,7 +1033,9 @@ void setup() {
   handlers.start = startFromWeb;
   handlers.stop = stopFromWeb;
   handlers.status = webStatusJson;
-  handlers.probe = webTestJson;
+  handlers.sensors = sensorsJson;
+  handlers.tare = tareFromWeb;
+  handlers.assignProbe = assignProbeFromWeb;
   handlers.flushQueue = forceInfluxFlushFromWeb;
   handlers.settings = []() { return deviceSettings.toPublicJson(); };
   handlers.saveSettings = saveDeviceSettingsFromWeb;
@@ -1624,40 +1052,23 @@ void setup() {
   Serial.print(FirmwareInfo::BUILD);
   Serial.print(F("\",\"settings_source\":\""));
   Serial.print(deviceSettings.source());
-  Serial.print(F("\",\"sda_gpio\":"));
-  Serial.print(Config::SDA_PIN);
+  Serial.print(F("\",\"vessels\":"));
+  Serial.print(sensors.count());
+  Serial.print(F(",\"sda_gpio\":"));
+  Serial.print(sensors.sdaPin());
   Serial.print(F(",\"scl_gpio\":"));
-  Serial.print(Config::SCL_PIN);
+  Serial.print(sensors.sclPin());
   Serial.print(F(",\"ds18b20_gpio\":"));
-  Serial.print(Config::DS18B20_PIN);
-  Serial.print(F(",\"interval_s\":"));
-  Serial.print(Config::READING_INTERVAL_S);
+  Serial.print(sensors.probePin());
   Serial.println(F("}"));
 }
 
 void loop() {
   serviceConnectivity();
-  serviceSensorRecovery();
-  serviceDoughSensor();
+  sensors.service();
   webInterface.tick();
 
-  if ((startRequested || stopRequested) && millis() - webRequestAtMs >= 120UL) {
-    if (stopRequested) stopSession();
-    if (startRequested) startSession();
-    startRequested = false;
-    stopRequested = false;
-  }
-
-  if (!sessionActive && sessionResumeAvailable &&
-      time(nullptr) >= Config::MIN_VALID_EPOCH) {
-    resumeSession();
-  }
-
-  if (sessionActive &&
-      millis() - lastReadingMs >= Config::READING_INTERVAL_S * 1000UL) {
-    emitMeasurement();
-    lastReadingMs = millis();
-  }
+  serviceTests();
 
   // Dieci minuti senza crash: i precedenti non contano piu'.
   if (crashCount > 0 && !safeMode && millis() > 600000UL) crashCount = 0;
@@ -1679,8 +1090,10 @@ void loop() {
   {
     const bool networkReady = WiFi.status() == WL_CONNECTED &&
                               time(nullptr) >= Config::MIN_VALID_EPOCH;
-    const bool idle = !sessionActive && !sessionResumeAvailable &&
-                      !startRequested;
+    const bool resuming = std::any_of(
+        std::begin(glasses), std::end(glasses),
+        [](const Glass& glass) { return glass.resumeAvailable; });
+    const bool idle = !anyActive() && !resuming && !startRequested;
     otaUpdater.service(networkReady, idle, deviceSettings.otaAutomatic());
   }
   updateStatusLed();

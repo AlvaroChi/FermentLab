@@ -14,16 +14,20 @@ class ObservableWebServer : public WebServer {
 
 // Ogni funzione restituisce il JSON della risposta.
 struct WebHandlers {
-  std::function<String()> test;
+  // glass = numero del vaso da 1; mask = un bit per vaso.
+  std::function<String()> glasses;
+  std::function<String(uint32_t glass, const String& body)> saveRecipe;
+  std::function<String(uint32_t mask, uint32_t phoneEpoch)> start;
+  std::function<String(uint32_t glass)> stop;
   std::function<String()> pastTests;
-  std::function<String(uint32_t id)> pastTest;
-  std::function<String(uint32_t id)> deletePastTest;
-  std::function<String(const String& body)> saveRecipe;
-  std::function<String(uint32_t phoneEpoch)> start;
-  std::function<String()> stop;
+  std::function<String(uint64_t id)> pastTest;
+  std::function<String(uint64_t id)> deletePastTest;
+
+  std::function<String()> sensors;
+  std::function<String(uint32_t glass)> tare;
+  std::function<String(uint32_t glass, uint32_t probe)> assignProbe;
 
   std::function<String()> status;
-  std::function<String()> probe;
   std::function<String()> flushQueue;
   std::function<String()> settings;
   std::function<String(const String& body)> saveSettings;
@@ -48,7 +52,7 @@ class WebInterface {
   void json(const char* path, Method method, std::function<String()> reply);
   void jsonBody(const char* path, Method method,
                 std::function<String(const String&)> reply);
-  uint32_t numberArg(const char* name);
+  uint64_t numberArg(const char* name);
 
   ObservableWebServer server_;
   WebHandlers handlers_;

@@ -7,6 +7,7 @@
 #include <functional>
 #include <vector>
 
+#include "Config.h"
 #include "DoughTracker.h"
 
 // Quello che il fornaio dice dell'impasto. Percentuali sulla farina.
@@ -26,35 +27,39 @@ struct Recipe {
 
 struct DoughTest {
   uint32_t startEpoch;
+  uint32_t glass;  // da 0
   uint32_t sequence;
   char sessionId[64];
   Recipe recipe;
   DoughTracker tracker;
 
-  void begin(const Recipe& chosen, uint32_t epoch);
+  // Unico anche tra prove partite nello stesso istante.
+  uint64_t id() const { return static_cast<uint64_t>(startEpoch) * 4 + glass; }
+  void begin(uint32_t glassIndex, const Recipe& chosen, uint32_t epoch);
 };
 
-// Prova in corso, ultima ricetta e archivio delle prove finite, su LittleFS.
+// Per ogni vaso la prova in corso e la ricetta preparata; poi l'archivio delle
+// prove finite. Tutto su LittleFS.
 class TestStore {
  public:
   bool begin(fs::FS& filesystem);
 
-  const Recipe& recipe() const { return recipe_; }
-  bool saveRecipe(const Recipe& recipe);
+  const Recipe& recipe(size_t glass) const { return recipes_[glass]; }
+  bool saveRecipe(size_t glass, const Recipe& recipe);
 
   bool saveActive(const DoughTest& test);
-  bool loadActive(DoughTest& test) const;
-  void clearActive();
+  bool loadActive(size_t glass, DoughTest& test) const;
+  void clearActive(size_t glass);
 
   bool archive(const DoughTest& test);
-  bool load(uint32_t id, DoughTest& test) const;
-  bool remove(uint32_t id);
+  bool load(uint64_t id, DoughTest& test) const;
+  bool remove(uint64_t id);
   // Dalla piu' recente alla piu' vecchia.
   void forEach(const std::function<void(const DoughTest&)>& visit) const;
 
  private:
-  std::vector<uint32_t> ids() const;
+  std::vector<uint64_t> ids() const;
 
   fs::FS* filesystem_ = nullptr;
-  Recipe recipe_;
+  Recipe recipes_[Config::MAX_GLASSES];
 };

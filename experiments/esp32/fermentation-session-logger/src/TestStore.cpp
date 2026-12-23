@@ -16,7 +16,7 @@ static_assert(std::is_trivially_copyable<DoughTest>::value,
               "DoughTest viene salvato byte per byte");
 
 // Da cambiare se cambia una delle strutture salvate con la stessa dimensione.
-constexpr uint32_t FILE_VERSION = 0x464C0001;
+constexpr uint32_t FILE_VERSION = 0x464C0002;
 
 uint32_t checksum(const uint8_t* data, size_t size) {
   uint32_t hash = 2166136261UL;
@@ -55,9 +55,13 @@ bool readFile(fs::FS& filesystem, const char* path, T& value) {
   return ok;
 }
 
-void pastTestPath(uint32_t id, char* out, size_t size) {
-  snprintf(out, size, "%s/%lu.bin", Config::PAST_TESTS_DIRECTORY,
-           static_cast<unsigned long>(id));
+void pastTestPath(uint64_t id, char* out, size_t size) {
+  snprintf(out, size, "%s/%llu.bin", Config::PAST_TESTS_DIRECTORY,
+           static_cast<unsigned long long>(id));
+}
+
+void glassPath(const char* format, size_t glass, char* out, size_t size) {
+  snprintf(out, size, format, static_cast<unsigned>(glass + 1));
 }
 
 // Copia un testo senza spezzare a meta' una lettera accentata.
@@ -118,8 +122,9 @@ void Recipe::toJson(JsonObject target) const {
   target["note"] = notes;
 }
 
-void DoughTest::begin(const Recipe& chosen, uint32_t epoch) {
+void DoughTest::begin(uint32_t glassIndex, const Recipe& chosen, uint32_t epoch) {
   memset(static_cast<void*>(this), 0, sizeof(*this));
+  glass = glassIndex;
   recipe = chosen;
   startEpoch = epoch;
   tracker.reset();
@@ -127,51 +132,61 @@ void DoughTest::begin(const Recipe& chosen, uint32_t epoch) {
 
 bool TestStore::begin(fs::FS& filesystem) {
   filesystem_ = &filesystem;
-  if (!readFile(filesystem, Config::RECIPE_FILE, recipe_)) recipe_.setDefault();
+  for (size_t g = 0; g < Config::MAX_GLASSES; ++g) {
+    char path[24];
+    glassPath(Config::RECIPE_FILE, g, path, sizeof(path));
+    if (!readFile(filesystem, path, recipes_[g])) recipes_[g].setDefault();
+  }
   return filesystem.exists(Config::PAST_TESTS_DIRECTORY) ||
          filesystem.mkdir(Config::PAST_TESTS_DIRECTORY);
 }
 
-bool TestStore::saveRecipe(const Recipe& recipe) {
-  recipe_ = recipe;
-  return filesystem_ != nullptr &&
-         writeFile(*filesystem_, Config::RECIPE_FILE, recipe_);
+bool TestStore::saveRecipe(size_t glass, const Recipe& recipe) {
+  recipes_[glass] = recipe;
+  char path[24];
+  glassPath(Config::RECIPE_FILE, glass, path, sizeof(path));
+  return filesystem_ != nullptr && writeFile(*filesystem_, path, recipe);
 }
 
 bool TestStore::saveActive(const DoughTest& test) {
-  return filesystem_ != nullptr &&
-         writeFile(*filesystem_, Config::ACTIVE_TEST_FILE, test);
+  char path[24];
+  glassPath(Config::ACTIVE_TEST_FILE, test.glass, path, sizeof(path));
+  return filesystem_ != nullptr && writeFile(*filesystem_, path, test);
 }
 
-bool TestStore::loadActive(DoughTest& test) const {
-  return filesystem_ != nullptr &&
-         readFile(*filesystem_, Config::ACTIVE_TEST_FILE, test);
+bool TestStore::loadActive(size_t glass, DoughTest& test) const {
+  char path[24];
+  glassPath(Config::ACTIVE_TEST_FILE, glass, path, sizeof(path));
+  return filesystem_ != nullptr && readFile(*filesystem_, path, test) &&
+         test.glass == glass;
 }
 
-void TestStore::clearActive() {
-  if (filesystem_ != nullptr && filesystem_->exists(Config::ACTIVE_TEST_FILE)) {
-    filesystem_->remove(Config::ACTIVE_TEST_FILE);
+void TestStore::clearActive(size_t glass) {
+  char path[24];
+  glassPath(Config::ACTIVE_TEST_FILE, glass, path, sizeof(path));
+  if (filesystem_ != nullptr && filesystem_->exists(path)) {
+    filesystem_->remove(path);
   }
 }
 
 bool TestStore::archive(const DoughTest& test) {
   if (filesystem_ == nullptr) return false;
-  const std::vector<uint32_t> existing = ids();
+  const std::vector<uint64_t> existing = ids();
   for (size_t i = Config::PAST_TESTS_MAX - 1; i < existing.size(); ++i) {
     remove(existing[i]);
   }
   char path[40];
-  pastTestPath(test.startEpoch, path, sizeof(path));
+  pastTestPath(test.id(), path, sizeof(path));
   return writeFile(*filesystem_, path, test);
 }
 
-bool TestStore::load(uint32_t id, DoughTest& test) const {
+bool TestStore::load(uint64_t id, DoughTest& test) const {
   char path[40];
   pastTestPath(id, path, sizeof(path));
   return filesystem_ != nullptr && readFile(*filesystem_, path, test);
 }
 
-bool TestStore::remove(uint32_t id) {
+bool TestStore::remove(uint64_t id) {
   char path[40];
   pastTestPath(id, path, sizeof(path));
   return filesystem_ != nullptr && filesystem_->exists(path) &&
@@ -181,13 +196,13 @@ bool TestStore::remove(uint32_t id) {
 void TestStore::forEach(
     const std::function<void(const DoughTest&)>& visit) const {
   std::unique_ptr<DoughTest> test(new DoughTest);
-  for (const uint32_t id : ids()) {
+  for (const uint64_t id : ids()) {
     if (load(id, *test)) visit(*test);
   }
 }
 
-std::vector<uint32_t> TestStore::ids() const {
-  std::vector<uint32_t> found;
+std::vector<uint64_t> TestStore::ids() const {
+  std::vector<uint64_t> found;
   if (filesystem_ == nullptr) return found;
   File directory = filesystem_->open(Config::PAST_TESTS_DIRECTORY);
   if (!directory || !directory.isDirectory()) return found;
@@ -195,13 +210,13 @@ std::vector<uint32_t> TestStore::ids() const {
        entry = directory.openNextFile()) {
     const char* name = strrchr(entry.name(), '/');
     name = name == nullptr ? entry.name() : name + 1;
-    unsigned long id = 0;
-    if (sscanf(name, "%lu.bin", &id) == 1 && id > 0) {
-      found.push_back(static_cast<uint32_t>(id));
+    unsigned long long id = 0;
+    if (sscanf(name, "%llu.bin", &id) == 1 && id > 0) {
+      found.push_back(static_cast<uint64_t>(id));
     }
     entry.close();
   }
   directory.close();
-  std::sort(found.begin(), found.end(), std::greater<uint32_t>());
+  std::sort(found.begin(), found.end(), std::greater<uint64_t>());
   return found;
 }

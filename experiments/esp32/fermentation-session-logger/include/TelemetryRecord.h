@@ -7,6 +7,7 @@
 struct TelemetryRecord {
   const char* deviceId = "";
   const char* sessionId = "";
+  uint32_t glass = 0;
   uint32_t sequence = 0;
   time_t timestamp = 0;
   uint32_t elapsedMs = 0;

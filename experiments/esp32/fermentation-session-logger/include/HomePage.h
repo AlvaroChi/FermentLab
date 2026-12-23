@@ -2,7 +2,8 @@
 
 #include <Arduino.h>
 
-// La pagina del fornaio: un numero grande, una frase, una curva.
+// La pagina del fornaio: in alto si salta da un vaso all'altro; per ognuno un
+// numero grande, una frase, una curva.
 const char HOME_HTML[] PROGMEM = R"HTML(<!doctype html>
 <html lang="it">
 <head>
@@ -10,8 +11,8 @@ const char HOME_HTML[] PROGMEM = R"HTML(<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FermentLab</title>
 <style>
-:root{color-scheme:light dark;--bg:#fff;--soft:#f1f2ef;--ink:#1b1d1a;--dim:#62675f;--line:#d9dcd5;--hot:#c4371b;--cold:#2a6fa8;--band:#dcebf7;--b2:#6b7a2a;--b3:#8a4b9b}
-@media(prefers-color-scheme:dark){:root{--bg:#151714;--soft:#222520;--ink:#f0f2ec;--dim:#a0a69b;--line:#363a33;--hot:#ff7a59;--cold:#79b8ea;--band:#1d3243;--b2:#b9cc62;--b3:#d197e0}}
+:root{color-scheme:light dark;--bg:#fff;--soft:#f1f2ef;--ink:#1b1d1a;--dim:#62675f;--line:#d9dcd5;--hot:#c4371b;--cold:#2a6fa8;--band:#dcebf7;--v1:#c4371b;--v2:#2f7d3b;--v3:#8a3fa0;--p1:#1b1d1a;--p2:#8b9087;--p3:#a87900}
+@media(prefers-color-scheme:dark){:root{--bg:#151714;--soft:#222520;--ink:#f0f2ec;--dim:#a0a69b;--line:#363a33;--hot:#ff7a59;--cold:#79b8ea;--band:#1d3243;--v1:#ff7a59;--v2:#74ce82;--v3:#d497e6;--p1:#f0f2ec;--p2:#8d9388;--p3:#e2b93f}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.4 system-ui,sans-serif;-webkit-tap-highlight-color:transparent}
 main{max-width:560px;margin:0 auto;padding:20px 18px 48px}
@@ -19,7 +20,16 @@ main{max-width:560px;margin:0 auto;padding:20px 18px 48px}
 h1{font-size:24px;margin:0 0 14px}h2{font-size:18px;margin:36px 0 4px}
 .dim{color:var(--dim);font-size:16px}
 #growth{font-size:clamp(88px,30vw,150px);font-weight:750;line-height:1;letter-spacing:-.05em;margin:18px 0 8px;font-variant-numeric:tabular-nums}
-#growth.cold{color:var(--cold)}#growth.hot{color:var(--hot)}
+#sentence.cold{color:var(--cold)}
+nav{position:sticky;top:0;z-index:5;background:var(--bg);display:flex;gap:6px;margin:-20px -18px 22px;padding:12px 18px;border-bottom:1px solid var(--line)}
+nav button{flex:1;min-width:0;min-height:68px;padding:4px;line-height:1.2;font-size:16px;border:3px solid transparent}
+nav button b{display:block;font-size:22px}nav button[aria-pressed=true]{background:var(--bg);border-color:var(--c,var(--ink))}
+nav button b,.badge{color:var(--c,var(--ink))}
+.glass{display:grid;grid-template-columns:34px 1fr auto;gap:2px 10px;align-items:baseline;width:100%;text-align:left;background:none;border-radius:0;border-bottom:1px solid var(--line);padding:14px 0}
+.glass .badge{font-size:26px;font-weight:750}.glass .big{font-size:30px;font-weight:750;color:var(--c)}.glass .dim{grid-column:2/4}
+.chips{display:grid;gap:8px}.chips button{text-align:left;padding:8px 16px;font-size:16px;min-height:56px}.chips button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.copy{display:flex;gap:8px}.copy button{flex:1;min-height:52px;font-size:16px}
+.note{background:var(--soft);border-radius:14px;padding:12px 16px;margin:0 0 18px;font-size:16px}.note a{color:inherit;font-weight:700}
 #sentence{font-size:23px;font-weight:600;line-height:1.25;margin-bottom:20px}
 svg{display:block;width:100%;height:auto;margin:6px 0}svg text{fill:var(--dim);font-size:13px}
 .row{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--line)}
@@ -43,6 +53,11 @@ footer{margin-top:36px;font-size:15px}footer a{color:var(--dim);margin-right:18p
 </head>
 <body><main>
 
+<nav id="tabs" aria-label="Vasi" hidden></nav>
+
+<section id="all" hidden></section>
+<div id="untared" class="note" hidden>Vaso non tarato: le percentuali sono approssimative. <a href="/vasi">Taralo</a></div>
+
 <section id="live" hidden>
   <h1 id="title"></h1>
   <div id="recipe" class="dim"></div>
@@ -51,7 +66,8 @@ footer{margin-top:36px;font-size:15px}footer a{color:var(--dim);margin-right:18p
 </section>
 
 <section id="setup" hidden>
-  <h1>Nuova prova</h1>
+  <h1 id="setupTitle">Nuova prova</h1>
+  <div id="copy" class="copy"></div>
   <label for="flour">Farina</label>
   <input id="flour" maxlength="55" list="flours" autocomplete="off" placeholder="es. Caputo Nuvola"><datalist id="flours"></datalist>
   <label for="water">Acqua %</label>
@@ -68,6 +84,7 @@ footer{margin-top:36px;font-size:15px}footer a{color:var(--dim);margin-right:18p
   </details>
 </section>
 
+<div id="with" hidden><div class="label">Fai partire insieme anche</div><div id="chips" class="chips"></div></div>
 <div id="msg" role="status"></div>
 <button id="start" class="main" hidden>Inizia</button>
 
@@ -82,14 +99,15 @@ footer{margin-top:36px;font-size:15px}footer a{color:var(--dim);margin-right:18p
   <div id="past"></div>
 </section>
 
-<footer><a href="/settings">Impostazioni</a><a href="/tecnica">Pagina tecnica</a></footer>
+<footer><a href="/vasi">Tara e sonde</a><a href="/settings">Impostazioni</a><a href="/tecnica">Pagina tecnica</a></footer>
 </main>
 <script>
 const $=id=>document.getElementById(id);
 const TYPES={fresh:'lievito fresco',dry:'lievito secco',sourdough:'lievito madre',none:'senza lievito'};
 const YEAST=[.01,.02,.03,.05,.07,.1,.15,.2,.3,.4,.5,.7,1,1.5,2,3,5,10,15,20,25,30,40];
-const COLORS=['--ink','--b2','--b3'];
-let now=null,past=[],shown=new Map(),type='fresh',filled=false,busy=false,armed=0;
+const PAST=['--p1','--p2','--p3'];
+// tab: numero del vaso, oppure 0 = tutti. drafts: ricette modificate e non ancora salvate.
+let now=null,past=[],shown=new Map(),type='fresh',busy=false,armed=0,tab=null,drafts={},saving=0,together=new Set(),formOf=0;
 
 async function api(path,method='GET',body){
   const c=new AbortController(),t=setTimeout(()=>c.abort(),8000);
@@ -102,14 +120,18 @@ const it=n=>String(n).replace('.',',');
 const num=id=>Number($(id).value.trim().replace(',','.')||NaN);
 const pct=n=>(n>0?'+':n<0?'−':'')+Math.abs(Math.round(n))+'%';
 function dur(m){const s=m>=600?60:5;m=Math.round(m/s)*s;const h=Math.floor(m/60),r=m%60;return !h?r+'\u00a0min':!r?h+'\u00a0h':h+'\u00a0h\u00a0'+String(r).padStart(2,'0')}
-const day=id=>new Date(id*1000).toLocaleDateString('it-IT',{day:'numeric',month:'short'});
-const title=t=>t.ricetta.nome||t.ricetta.farina||'Prova del '+day(t.id);
+const day=t=>new Date(t.inizio*1000).toLocaleDateString('it-IT',{day:'numeric',month:'short'});
+const title=t=>t.ricetta.nome||t.ricetta.farina||(t.inizio?'Prova del '+day(t):'Senza nome');
 function details(t){const r=t.ricetta,p=[];if(r.nome&&r.farina)p.push(r.farina);p.push('acqua '+it(r.acqua)+'%');
   p.push(r.tipo_lievito==='none'?TYPES.none:TYPES[r.tipo_lievito]+' '+it(r.lievito)+'%');
   if(r.autolisi)p.push('autolisi '+dur(r.autolisi));if(r.note)p.push(r.note);return p.join(' · ')}
+const glass=n=>now.vasi[n-1],many=()=>now.vasi.length>1,recipeOf=n=>drafts[n]||glass(n).ricetta;
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
 
 function setType(t){type=t;for(const b of $('type').children)b.setAttribute('aria-pressed',b.dataset.t===t);$('yeastBox').hidden=t==='none'}
-function fill(r){$('flour').value=r.farina;$('water').value=it(r.acqua);$('yeast').value=it(r.lievito);$('auto').value=r.autolisi;setType(r.tipo_lievito)}
+function fill(r){$('flour').value=r.farina;$('water').value=it(r.acqua);$('yeast').value=it(r.lievito);$('auto').value=r.autolisi;$('name').value=r.nome;$('notes').value=r.note;setType(r.tipo_lievito)}
+const read=()=>({nome:$('name').value.trim(),farina:$('flour').value.trim(),note:$('notes').value.trim(),acqua:num('water'),tipo_lievito:type,lievito:type==='none'?0:num('yeast'),autolisi:num('auto')||0});
+const valid=r=>r.acqua>=0&&r.lievito>=0;
 function step(id,d){const v=num(id)||0;let n;
   if(id==='yeast')n=d>0?YEAST.find(x=>x>v+1e-6)||v:[...YEAST].reverse().find(x=>x<v-1e-6)||YEAST[0];
   else n=Math.max(0,v+d*(id==='auto'?10:1));
@@ -139,25 +161,59 @@ function phaseRows(t){const box=$('phases');box.replaceChildren();if(!t)return;
   for(const p of t.fasi){const row=document.createElement('div'),a=document.createElement('span'),b=document.createElement('b');row.className='row';
     a.textContent=(p.frigo?'Frigo ':'Fuori ')+dur(p.a-p.da)+(p.gradi===null?'':' a '+Math.round(p.gradi)+'°');if(p.frigo)a.className='cold';
     b.textContent=p.crescita===null?'—':pct(p.crescita);row.append(a,b);box.appendChild(row)}}
-function curves(){const list=[];if(now&&now.attiva)list.push({t:now.prova,color:'--hot'});let i=0;
-  for(const t of shown.values())if(t)list.push({t,color:COLORS[i++%3]});
-  draw(list);phaseRows(list.length===1?list[0].t:now&&now.attiva?now.prova:null)}
+function curves(){const list=[];
+  if(tab)glass(tab).attiva&&list.push({t:glass(tab).prova,color:'--v'+tab});
+  else for(const v of now.vasi)if(v.attiva)list.push({t:v.prova,color:'--v'+v.vaso});
+  let i=0;for(const t of shown.values())if(t)list.push({t,color:PAST[i++%3]});
+  draw(list);phaseRows(tab&&glass(tab).attiva?glass(tab).prova:list.length===1?list[0].t:null)}
 
+function short(v){return v.attiva?v.crescita===null?'…':pct(v.crescita):v.riprende?'riprende':v.blocco?'controlla':'libero'}
+function renderTabs(){const n=$('tabs');n.hidden=!many();if(!many())return;n.replaceChildren();
+  const add=(id,head,sub)=>{const b=el('button'),h=el('b','',head);b.setAttribute('aria-pressed',tab===id);if(id)b.style.setProperty('--c','var(--v'+id+')');b.append(h,sub);b.onclick=()=>go(id);n.appendChild(b)};
+  for(const v of now.vasi)add(v.vaso,v.vaso,short(v));add(0,'Tutti','insieme')}
+function renderAll(){const box=$('all');box.replaceChildren();
+  for(const v of now.vasi){const b=el('button','glass');b.style.setProperty('--c','var(--v'+v.vaso+')');b.onclick=()=>go(v.vaso);
+    if(v.attiva)b.append(el('span','badge',v.vaso),el('b','',title(v.prova)),el('span','big',short(v)),el('span','dim',details(v.prova)),el('span','dim',v.frase));
+    else b.append(el('span','badge',v.vaso),el('b','',v.riprende?'Sta per riprendere':v.blocco?'Da controllare':'Libero'),el('span'),el('span','dim',v.blocco||'Tocca per preparare un impasto.'));
+    box.appendChild(b)}}
+function renderSetup(){const v=glass(tab);
+  if(formOf!==tab||!drafts[tab]&&!$('setup').contains(document.activeElement)){fill(recipeOf(tab));formOf=tab}
+  $('setupTitle').textContent=many()?'Vaso '+tab+': nuova prova':'Nuova prova';
+  $('copy').replaceChildren(...now.vasi.filter(o=>o.vaso!==tab).map(o=>{const b=el('button','','Copia dal vaso '+o.vaso);b.onclick=()=>{const r={...(o.attiva?o.prova.ricetta:recipeOf(o.vaso)),nome:'',note:''};fill(r);edited()};return b}));
+  const free=now.vasi.filter(o=>o.vaso!==tab&&!o.attiva&&!o.blocco&&!o.riprende);
+  for(const n of together)if(!free.some(o=>o.vaso===n))together.delete(n);
+  $('with').hidden=!free.length||!!v.blocco;
+  $('chips').replaceChildren(...free.map(o=>{const r=recipeOf(o.vaso),b=el('button','','Vaso '+o.vaso+' · '+(r.nome||r.farina||'farina da scrivere')+' · '+details({ricetta:{...r,nome:'',note:''}}));b.setAttribute('aria-pressed',together.has(o.vaso));b.onclick=()=>{together.has(o.vaso)?together.delete(o.vaso):together.add(o.vaso);renderSetup()};return b}));
+  const go=[tab,...together].sort();$('start').textContent=!many()?'Inizia':go.length===1?'Inizia vaso '+tab:'Inizia vasi '+go.slice(0,-1).join(', ')+' e '+go.at(-1);
+  $('start').disabled=busy||!!v.blocco||v.riprende}
 function render(){
-  const on=now.attiva;$('live').hidden=!on;$('stop').hidden=!on;$('setup').hidden=on;$('start').hidden=on;
-  if(on){const t=now.prova,g=$('growth');$('title').textContent=title(t);$('recipe').textContent=details(t);
-    g.textContent=now.crescita===null?'…':pct(now.crescita);g.className=now.frigo?'cold':now.crescita>=5?'hot':'';
-    $('sentence').textContent=now.frase;$('dough').textContent=now.impasto===null?'':'Impasto adesso '+it(now.impasto)+'°';filled=false}
-  else{if(!filled){fill(now.ricetta);filled=true}$('dough').textContent='';$('start').disabled=!!now.blocco}
-  if(!busy)$('msg').textContent=!on&&now.blocco||'';
+  if(tab===null||tab>now.vasi.length){const on=now.vasi.filter(v=>v.attiva);tab=on.length>1?0:on.length?on[0].vaso:1}
+  if(!many())tab=1;
+  const v=tab?glass(tab):null,on=!!v&&v.attiva;
+  renderTabs();$('all').hidden=!!v;$('live').hidden=!on;$('stop').hidden=!on;$('setup').hidden=$('start').hidden=!v||on;$('with').hidden=true;
+  $('untared').hidden=!v||v.tarato||!!v.blocco;
+  $('dough').textContent=on&&v.impasto!==null?'Impasto adesso '+it(v.impasto)+'°':'';
+  if(!v)renderAll();
+  else if(on){const t=v.prova,g=$('growth');$('title').textContent=(many()?'Vaso '+tab+' · ':'')+title(t);$('recipe').textContent=details(t);
+    g.textContent=short(v);g.style.color='var(--v'+tab+')';$('sentence').textContent=v.frase;$('sentence').className=v.frigo?'cold':'';
+    if(!armed)$('stop').textContent=many()?'Fine prova vaso '+tab:'Fine prova'}
+  else renderSetup();
+  if(!busy)$('msg').textContent=v&&!on?v.riprende?'Aspetto di sapere che ore sono per riprendere la prova.':v.blocco||'':'';
   curves()}
+function disarm(){clearTimeout(armed);armed=0;$('stop').classList.remove('sure')}
+function go(n){if(n===tab)return;flush();disarm();tab=n;formOf=0;render();scrollTo(0,0)}
+
+// La ricetta si salva da sola: si puo' preparare il vaso 1, passare al 2 e tornare.
+function edited(){const r=read();if(!valid(r))return;drafts[tab]=r;clearTimeout(saving);saving=setTimeout(flush,1500);renderSetup()}
+async function flush(){clearTimeout(saving);for(const n in drafts)await saveRecipe(+n).catch(()=>{})}
+async function saveRecipe(n){const r=drafts[n];if(!r)return;await api('/api/ricetta?vaso='+n,'PUT',r);glass(n).ricetta=r;if(drafts[n]===r)delete drafts[n]}
 function renderPast(){
   $('pastBox').hidden=!past.length;const box=$('past');box.replaceChildren();
   const flours=[...new Set(past.map(t=>t.ricetta.farina).filter(Boolean))];$('flours').replaceChildren(...flours.map(f=>{const o=document.createElement('option');o.value=f;return o}));
   const order=[...shown.keys()];
   for(const t of past){const b=document.createElement('button'),dot=document.createElement('i'),r=document.createElement('b'),d=document.createElement('span'),k=order.indexOf(t.id);
-    b.className='past';b.setAttribute('aria-pressed',k>=0);d.className='dim';if(k>=0){const c='var('+COLORS[k%3]+')';dot.style.background=c;dot.style.borderColor=c}
-    r.append(dot,t.risultato);d.textContent=day(t.id)+' · '+(t.ricetta.nome||t.ricetta.farina?title(t)+' · ':'')+details(t);
+    b.className='past';b.setAttribute('aria-pressed',k>=0);d.className='dim';if(k>=0){const c='var('+PAST[k%3]+')';dot.style.background=c;dot.style.borderColor=c}
+    r.append(dot,t.risultato);d.textContent=day(t)+' · '+(t.ricetta.nome||t.ricetta.farina?title(t)+' · ':'')+details(t);
     b.append(r,d);b.onclick=()=>pick(t.id);box.appendChild(b);
     if(k>=0){const x=document.createElement('button');x.className='del';x.textContent='Elimina';x.onclick=()=>{if(x.dataset.sure)del(t.id);else{x.dataset.sure=1;x.textContent='Sicuro? Tocca ancora'}};box.appendChild(x)}}
 }
@@ -169,23 +225,27 @@ async function pick(id){
 async function del(id){try{await api('/api/prove/una?id='+id,'DELETE');shown.delete(id);await loadPast();curves()}catch(e){say(e.message)}}
 const say=t=>{$('msg').textContent=t};
 async function loadPast(){past=await api('/api/prove');renderPast()}
-async function refresh(){now=await api('/api/prova');render()}
+async function refresh(){now=await api('/api/vasi');render()}
 async function act(fn){if(busy)return;busy=true;$('start').disabled=$('stop').disabled=true;say('Un attimo…');
-  try{await fn();busy=false;await loadPast()}catch(e){say(e.message)}finally{busy=false;$('start').disabled=!!(now&&now.blocco);$('stop').disabled=false}}
-async function until(active){for(let i=0;i<10;i++){await new Promise(r=>setTimeout(r,700));try{await refresh();if(now.attiva===active){say('');return}}catch(e){}}throw Error('La scheda non risponde, riprova.')}
+  try{await fn();say('');await loadPast()}catch(e){say(e.message)}finally{busy=false;$('stop').disabled=false;if(tab&&!glass(tab).attiva)renderSetup()}}
+async function until(done){for(let i=0;i<10;i++){await new Promise(r=>setTimeout(r,700));try{await refresh()}catch(e){continue}if(done())return}throw Error('La scheda non risponde, riprova.')}
 
 document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
-  if(b.dataset.for)step(b.dataset.for,Number(b.dataset.d));if(b.dataset.t)setType(b.dataset.t)});
+  if(b.dataset.for){step(b.dataset.for,Number(b.dataset.d));edited()}if(b.dataset.t){setType(b.dataset.t);edited()}});
+$('setup').addEventListener('input',edited);
 $('start').onclick=()=>act(async()=>{
-  const r={nome:$('name').value.trim(),farina:$('flour').value.trim(),note:$('notes').value.trim(),acqua:num('water'),tipo_lievito:type,lievito:type==='none'?0:num('yeast'),autolisi:num('auto')||0};
-  if(!(r.acqua>=0)||!(r.lievito>=0))throw Error('Ricontrolla acqua e lievito.');
-  await api('/api/ricetta','PUT',r);await api('/api/prova/inizia?ora='+Math.floor(Date.now()/1000),'POST');
-  shown.clear();$('name').value=$('notes').value='';await until(true);scrollTo(0,0)});
-$('stop').onclick=()=>{const b=$('stop');
-  if(!armed){b.textContent='Sicuro? Tocca ancora';b.classList.add('sure');armed=setTimeout(()=>{armed=0;b.textContent='Fine prova';b.classList.remove('sure')},4000);return}
-  clearTimeout(armed);armed=0;b.textContent='Fine prova';b.classList.remove('sure');
-  const id=now.prova.id;act(async()=>{await api('/api/prova/ferma','POST');await until(false);await loadPast();if(past.some(t=>t.id===id)&&!shown.has(id))await pick(id);$('chart').scrollIntoView({block:'center'})})};
-async function loop(){if(!busy)try{await refresh();if(!past.loaded){await loadPast();past.loaded=true}}catch(e){say(e.message)}setTimeout(loop,document.hidden?30000:10000)}
+  if(!valid(read()))throw Error('Ricontrolla acqua e lievito.');
+  const list=[tab,...together];drafts[tab]=read();clearTimeout(saving);
+  for(const n of list)await saveRecipe(n);
+  await api('/api/inizia?vasi='+list.reduce((m,n)=>m|1<<n-1,0)+'&ora='+Math.floor(Date.now()/1000),'POST');
+  shown.clear();together.clear();if(list.length>1)tab=0;formOf=0;
+  await until(()=>list.every(n=>glass(n).attiva));scrollTo(0,0)});
+$('stop').onclick=()=>{const b=$('stop'),n=tab;
+  if(!armed){b.textContent='Sicuro? Tocca ancora';b.classList.add('sure');armed=setTimeout(()=>{disarm();render()},4000);return}
+  disarm();const id=glass(n).prova.id;act(async()=>{await api('/api/ferma?vaso='+n,'POST');await until(()=>!glass(n).attiva);await loadPast();
+    if(past.some(t=>t.id===id)&&!shown.has(id))await pick(id);$('chart').scrollIntoView({block:'center'})})};
+let loaded=false;
+async function loop(){if(!busy)try{await refresh();if(!loaded){await loadPast();loaded=true}}catch(e){say(e.message)}setTimeout(loop,document.hidden?30000:10000)}
 loop();
 </script>
 </body></html>

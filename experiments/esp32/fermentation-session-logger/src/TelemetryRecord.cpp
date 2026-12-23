@@ -56,6 +56,8 @@ String toInfluxLineProtocol(const TelemetryRecord& record) {
   appendEscapedTag(line, record.deviceId);
   line += ",session_id=";
   appendEscapedTag(line, record.sessionId);
+  line += ",vessel_id=vessel-";
+  line += String(record.glass + 1);
 
   bool hasField = false;
   appendIntegerField(line, "sequence", record.sequence, hasField);
@@ -79,6 +81,8 @@ String recipeToInfluxLineProtocol(const char* deviceId, const DoughTest& test) {
   appendEscapedTag(line, deviceId);
   line += ",session_id=";
   appendEscapedTag(line, test.sessionId);
+  line += ",vessel_id=vessel-";
+  line += String(test.glass + 1);
 
   bool hasField = false;
   appendStringField(line, "schema", "fermentlab.session.v1", hasField);

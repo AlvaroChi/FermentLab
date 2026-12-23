@@ -87,19 +87,28 @@ void WebInterface::configureRoutes() {
   page("/settings", SETTINGS_HTML);
   page("/tecnica", TECH_HTML);
 
-  json("/api/prova", HTTP_GET, handlers_.test);
+  json("/api/vasi", HTTP_GET, handlers_.glasses);
+  jsonBody("/api/ricetta", HTTP_PUT, [this](const String& body) {
+    return handlers_.saveRecipe(numberArg("vaso"), body);
+  });
+  json("/api/inizia", HTTP_POST, [this]() {
+    return handlers_.start(numberArg("vasi"), numberArg("ora"));
+  });
+  json("/api/ferma", HTTP_POST,
+       [this]() { return handlers_.stop(numberArg("vaso")); });
   json("/api/prove", HTTP_GET, handlers_.pastTests);
   json("/api/prove/una", HTTP_GET,
        [this]() { return handlers_.pastTest(numberArg("id")); });
   json("/api/prove/una", HTTP_DELETE,
        [this]() { return handlers_.deletePastTest(numberArg("id")); });
-  jsonBody("/api/ricetta", HTTP_PUT, handlers_.saveRecipe);
-  json("/api/prova/inizia", HTTP_POST,
-       [this]() { return handlers_.start(numberArg("ora")); });
-  json("/api/prova/ferma", HTTP_POST, handlers_.stop);
 
+  json("/api/sensori", HTTP_GET, handlers_.sensors);
+  json("/api/tara", HTTP_POST,
+       [this]() { return handlers_.tare(numberArg("vaso")); });
+  json("/api/sonda", HTTP_POST, [this]() {
+    return handlers_.assignProbe(numberArg("vaso"), numberArg("sonda"));
+  });
   json("/api/status", HTTP_GET, handlers_.status);
-  json("/api/test", HTTP_POST, handlers_.probe);
   json("/api/influx/flush", HTTP_POST, handlers_.flushQueue);
   json("/api/settings", HTTP_GET, handlers_.settings);
   jsonBody("/api/settings", HTTP_PUT, handlers_.saveSettings);
@@ -139,6 +148,6 @@ void WebInterface::jsonBody(const char* path, Method method,
   });
 }
 
-uint32_t WebInterface::numberArg(const char* name) {
-  return strtoul(server_.arg(name).c_str(), nullptr, 10);
+uint64_t WebInterface::numberArg(const char* name) {
+  return strtoull(server_.arg(name).c_str(), nullptr, 10);
 }

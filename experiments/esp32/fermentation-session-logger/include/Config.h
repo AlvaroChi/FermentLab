@@ -4,14 +4,21 @@
 
 namespace Config {
 
+struct I2cPins {
+  int sda;
+  int scl;
+};
+
+constexpr size_t MAX_GLASSES = 3;
+constexpr size_t MAX_PROBES = 6;
+
 #if defined(FERMENTLAB_BOARD_ESP32) && \
     defined(FERMENTLAB_BOARD_S3_ZERO)
 #error "Select only one FermentLab board profile"
 #elif defined(FERMENTLAB_BOARD_ESP32)
 constexpr char BOARD_PROFILE[] = "ESP32_CLASSIC";
-constexpr uint8_t SDA_PIN = 21;
-constexpr uint8_t SCL_PIN = 22;
-constexpr uint8_t DS18B20_PIN = 27;
+constexpr I2cPins I2C_PINS[] = {{21, 22}};
+constexpr int PROBE_PINS[] = {27};
 #if defined(FERMENTLAB_STATUS_LED_PIN)
 constexpr int8_t STATUS_LED_PIN = FERMENTLAB_STATUS_LED_PIN;
 #else
@@ -19,9 +26,11 @@ constexpr int8_t STATUS_LED_PIN = 2;
 #endif
 #elif defined(FERMENTLAB_BOARD_S3_ZERO)
 constexpr char BOARD_PROFILE[] = "WAVESHARE_ESP32_S3_ZERO";
-constexpr uint8_t SDA_PIN = 1;
-constexpr uint8_t SCL_PIN = 2;
-constexpr uint8_t DS18B20_PIN = 4;
+// Due cablaggi in giro: quello delle prove al banco (I2C 8/9, microSD 4-7) e
+// quello dello schema KiCad e del primo prototipo (I2C 1/2, sonde 4). La scheda
+// li prova e usa quello dove rispondono i sensori.
+constexpr I2cPins I2C_PINS[] = {{8, 9}, {1, 2}};
+constexpr int PROBE_PINS[] = {10, 4, 11, 12, 13, 1, 2, 3};
 #if defined(FERMENTLAB_STATUS_LED_PIN)
 constexpr int8_t STATUS_LED_PIN = FERMENTLAB_STATUS_LED_PIN;
 #else
@@ -46,17 +55,8 @@ constexpr bool STATUS_LED_IS_NEOPIXEL = true;
 constexpr bool STATUS_LED_IS_NEOPIXEL = false;
 #endif
 
-static_assert(SDA_PIN != SCL_PIN && SDA_PIN != DS18B20_PIN &&
-                  SCL_PIN != DS18B20_PIN,
-              "Sensor pins must be unique");
-static_assert(STATUS_LED_PIN < 0 ||
-                  (STATUS_LED_PIN != static_cast<int8_t>(SDA_PIN) &&
-                   STATUS_LED_PIN != static_cast<int8_t>(SCL_PIN) &&
-                   STATUS_LED_PIN != static_cast<int8_t>(DS18B20_PIN)),
-              "Status LED pin conflicts with sensor pins");
-
 constexpr uint8_t DS18B20_RESOLUTION_BITS = 12;
-constexpr uint32_t DS18B20_CONVERSION_MS = 750;
+constexpr uint32_t PROBE_PERIOD_MS = 2000;  // la conversione ne chiede 750
 // 100 kHz is intentionally conservative for breadboards and longer jumpers.
 constexpr uint32_t I2C_FREQUENCY_HZ = 100000;
 constexpr uint16_t I2C_TRANSACTION_TIMEOUT_MS = 10;
@@ -67,25 +67,19 @@ constexpr uint32_t STARTUP_UPLOAD_GRACE_MS = 8000;
 constexpr uint32_t STARTUP_UPLOAD_GRACE_MS = 500;
 #endif
 
-constexpr uint8_t VL53L0X_I2C_ADDRESS = 0x29;
-constexpr uint8_t SHT3X_DEFAULT_I2C_ADDRESS = 0x44;
-constexpr uint8_t SHT3X_ALTERNATE_I2C_ADDRESS = 0x45;
 constexpr uint32_t SHT3X_MEASUREMENT_DELAY_MS = 20;
 
 constexpr uint16_t SENSOR_TIMEOUT_MS = 500;
 constexpr uint32_t SENSOR_RETRY_INTERVAL_MS = 15000;
-constexpr uint32_t TIMEOUT_MARGIN_MS = 250;
 constexpr uint32_t TIMING_BUDGET_MS = 50;
-constexpr uint32_t SAMPLE_DELAY_MS = 20;
 constexpr float SIGNAL_RATE_LIMIT_MCPS = 0.25f;
 
-constexpr size_t WARMUP_READINGS = 5;
+constexpr size_t WARMUP_READINGS = 2;
 constexpr size_t FILTER_SAMPLE_COUNT = 7;
 constexpr size_t MIN_VALID_SAMPLES = 5;
-constexpr size_t MAX_SAMPLE_ATTEMPTS = 14;
+constexpr size_t MAX_SAMPLE_ATTEMPTS = 16;
 
 constexpr uint16_t MIN_SENSOR_RANGE_MM = 5;
-constexpr uint16_t MAX_SENSOR_RANGE_MM = 2000;
 constexpr uint8_t DEVICE_STATUS_RANGE_COMPLETE = 11;
 
 // Final-case calibration collected on 2026-08-04. Raw medians are mapped to
@@ -111,11 +105,8 @@ constexpr DistanceCalibrationPoint DISTANCE_CALIBRATION[] = {
 };
 constexpr size_t DISTANCE_CALIBRATION_COUNT =
     sizeof(DISTANCE_CALIBRATION) / sizeof(DISTANCE_CALIBRATION[0]);
-constexpr float CALIBRATED_MIN_MM = 10.0f;
-constexpr float CALIBRATED_MAX_MM = 148.0f;
 
-// L'impasto si muove in ore: una misura ogni due minuti basta e lascia posto a
-// oltre due giorni di arretrato se in frigo il Wi-Fi non arriva.
+// L'impasto si muove in ore: una misura ogni due minuti basta e avanza.
 constexpr uint32_t READING_INTERVAL_S = 120;
 constexpr uint32_t FIRST_READING_DELAY_MS = 10000;
 constexpr uint32_t WIFI_TIMEOUT_MS = 20000;
@@ -134,15 +125,16 @@ constexpr uint32_t INFLUX_RETRY_INITIAL_MS = 5000;
 constexpr uint32_t INFLUX_RETRY_MAX_MS = 5 * 60 * 1000UL;
 constexpr uint32_t INFLUX_SUCCESS_PAUSE_MS = 250;
 // Spazio che la coda InfluxDB lascia sempre libero per prova e archivio.
-constexpr size_t STORAGE_RESERVE_BYTES = 200 * 1024;
+constexpr size_t STORAGE_RESERVE_BYTES = 100 * 1024;
 
 // LittleFS offset of the default.csv table used before the OTA layout.
 constexpr uint32_t LEGACY_FS_PARTITION_ADDRESS = 0x290000;
 
-constexpr char ACTIVE_TEST_FILE[] = "/prova-attiva.bin";
-constexpr char RECIPE_FILE[] = "/ricetta.bin";
+// %u = numero del vaso, da 1.
+constexpr char ACTIVE_TEST_FILE[] = "/prova-%u.bin";
+constexpr char RECIPE_FILE[] = "/ricetta-%u.bin";
 constexpr char PAST_TESTS_DIRECTORY[] = "/prove";
-constexpr size_t PAST_TESTS_MAX = 30;
+constexpr size_t PAST_TESTS_MAX = 45;
 
 constexpr uint16_t WEB_SERVER_PORT = 80;
 constexpr char WEB_HOSTNAME[] = "fermentlab";
@@ -158,6 +150,7 @@ constexpr uint32_t WEB_SERVER_RETRY_INTERVAL_MS = 1000;
 // Physical distance from the enclosure datum to the inner vessel bottom.
 // The optical bottom reading is deliberately not used because the curved or
 // reflective empty vessel produced position-dependent results.
+// Vale finche' il vaso non viene tarato dalla pagina tecnica.
 constexpr float SENSOR_TO_CONTAINER_BOTTOM_MM = 148.0f;
 
 constexpr char TIMEZONE[] = "CET-1CEST,M3.5.0/2,M10.5.0/3";
