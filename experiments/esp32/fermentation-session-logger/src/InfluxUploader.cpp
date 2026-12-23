@@ -67,9 +67,10 @@ int postToProfile(File& segment, size_t bytes,
 
 }  // namespace
 
-void InfluxUploader::begin(PersistentQueue& queue,
+void InfluxUploader::begin(PersistentQueue& internal, PersistentQueue& card,
                            const DeviceSettings& settings) {
-  queue_ = &queue;
+  queues_[0] = &internal;
+  queues_[1] = &card;
   settings_ = &settings;
   retryDelayMs_ = Config::INFLUX_RETRY_INITIAL_MS;
 }
@@ -79,7 +80,7 @@ void InfluxUploader::forceNextAttempt() {
 }
 
 InfluxUploadEvent InfluxUploader::tick() {
-  if (queue_ == nullptr || settings_ == nullptr) {
+  if (queues_[0] == nullptr || settings_ == nullptr) {
     return InfluxUploadEvent::None;
   }
   if (!configurationAvailable()) {
@@ -100,10 +101,17 @@ InfluxUploadEvent InfluxUploader::tick() {
 
   String path;
   size_t bytes = 0;
-  if (!queue_->peekOldest(path, bytes)) {
+  PersistentQueue* queue = nullptr;
+  for (PersistentQueue* candidate : queues_) {
+    if (candidate->peekOldest(path, bytes)) {
+      queue = candidate;
+      break;
+    }
+  }
+  if (queue == nullptr) {
     return InfluxUploadEvent::None;
   }
-  File segment = queue_->openForRead(path.c_str());
+  File segment = queue->openForRead(path.c_str());
   if (!segment) {
     scheduleFailure(now);
     lastHttpCode_ = 0;
@@ -129,7 +137,7 @@ InfluxUploadEvent InfluxUploader::tick() {
 
   segment.close();
 
-  if (uploadSucceeded && queue_->remove(path.c_str())) {
+  if (uploadSucceeded && queue->remove(path.c_str())) {
     lastUploadedBytes_ = bytes;
     retryDelayMs_ = Config::INFLUX_RETRY_INITIAL_MS;
     nextAttemptMs_ = now + Config::INFLUX_SUCCESS_PAUSE_MS;

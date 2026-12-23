@@ -6,8 +6,10 @@
 class PersistentQueue {
  public:
   bool begin(fs::FS& filesystem);
+  void end();  // la card e' sparita: quello che c'e' sopra resta li'
+  bool ready() const { return filesystem_ != nullptr; }
   bool enqueue(const String& lineProtocol);
-  bool peekOldest(String& path, size_t& bytes) const;
+  bool peekOldest(String& path, size_t& bytes);
   File openForRead(const char* path) const;
   bool remove(const char* path);
   size_t pendingRecords() const { return pendingRecords_; }
@@ -18,6 +20,7 @@ class PersistentQueue {
   String segmentPath(uint32_t id) const;
 
   fs::FS* filesystem_ = nullptr;
+  uint32_t oldestSegmentId_ = 0;
   uint32_t currentSegmentId_ = 0;
   size_t pendingRecords_ = 0;
 };

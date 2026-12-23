@@ -273,8 +273,8 @@ void GlassSensors::findProbes() {
   if (probePin_ < 0 || !search(probePin_)) {
     probePin_ = -1;
     for (const int pin : Config::PROBE_PINS) {
-      // Mai sui fili dell'I2C, ne' su quelli della microSD nel cablaggio da banco.
-      if (pin == sda_ || pin == scl_ || (sda_ == 8 && pin >= 4 && pin <= 7)) continue;
+      // Mai sui fili dell'I2C, ne' su quelli della microSD.
+      if (pin == sda_ || pin == scl_ || ((sda_ == 8 || sdPinsInUse_) && pin >= 4 && pin <= 7)) continue;
       if (search(pin)) {
         probePin_ = pin;
         break;

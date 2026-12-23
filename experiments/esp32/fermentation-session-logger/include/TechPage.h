@@ -32,7 +32,7 @@ const ok=b=>b?'ok':'NON trovato';
 async function refresh(){try{const s=await api('/api/status');table($('status'),[
  ['Firmware',s.firmware_version+' ('+s.firmware_build+')'],['Aggiornato',s.firmware_installed_at],['Ora',s.timestamp||'non sincronizzata'],
  ['Multiplexer',s.mux_present?'ok':'non trovato (un vaso solo)'],['I²C',s.sda_gpio<0?'NON trovato':'SDA GPIO'+s.sda_gpio+' · SCL GPIO'+s.scl_gpio],
- ['Sonde impasto',s.probe_gpio<0?'NON trovate':'GPIO'+s.probe_gpio],['Orologio RTC',s.rtc_present?'ok':'non trovato o senza ora'],['Memoria',ok(s.storage_ready)],
+ ['Sonde impasto',s.probe_gpio<0?'NON trovate':'GPIO'+s.probe_gpio],['Orologio RTC',s.rtc_present?'ok':'non trovato o senza ora'],['Memoria interna',ok(s.storage_ready)],['MicroSD',ok(s.sd_ready)],
  ['Wi-Fi',s.wifi_ssid?s.wifi_ssid+' · '+s.rssi_dbm+' dBm':'non connesso'],['IP',s.ip],
  ['InfluxDB',s.influx_configured?s.queue_records+' misure da inviare':'non configurato (facoltativo)'],
  ['Prove',s.session_active?'in corso':'nessuna'],['Ultima misura',s.last_measurement_at],

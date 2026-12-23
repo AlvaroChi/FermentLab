@@ -29,6 +29,7 @@ nav button b,.badge{color:var(--c,var(--ink))}
 .glass .badge{font-size:26px;font-weight:750}.glass .big{font-size:30px;font-weight:750;color:var(--c)}.glass .dim{grid-column:2/4}
 .chips{display:grid;gap:8px}.chips button{text-align:left;padding:8px 16px;font-size:16px;min-height:56px}.chips button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
 .copy{display:flex;gap:8px}.copy button{flex:1;min-height:52px;font-size:16px}
+.copyall{width:100%;margin-top:14px}
 .note{background:var(--soft);border-radius:14px;padding:12px 16px;margin:0 0 18px;font-size:16px}.note a{color:inherit;font-weight:700}
 #sentence{font-size:23px;font-weight:600;line-height:1.25;margin-bottom:20px}
 svg{display:block;width:100%;height:auto;margin:6px 0}svg text{fill:var(--dim);font-size:13px}
@@ -48,7 +49,7 @@ summary{padding:18px 0 0;color:var(--dim);cursor:pointer}
 .past b{display:block}.past i{display:inline-block;width:14px;height:14px;border-radius:50%;border:2px solid var(--dim);margin-right:9px;vertical-align:-1px}
 .del{min-height:44px;padding:0 16px;margin:8px 0;color:var(--hot);font-size:16px}
 #msg{color:var(--hot);font-weight:600;min-height:26px;margin-top:12px}
-footer{margin-top:36px;font-size:15px}footer a{color:var(--dim);margin-right:18px}
+footer{margin-top:36px;font-size:15px}footer a{color:var(--dim);margin-right:18px;display:inline-block;padding:6px 0}
 </style>
 </head>
 <body><main>
@@ -56,6 +57,7 @@ footer{margin-top:36px;font-size:15px}footer a{color:var(--dim);margin-right:18p
 <nav id="tabs" aria-label="Vasi" hidden></nav>
 
 <section id="all" hidden></section>
+<div id="noCard" class="note" hidden><b>MicroSD non trovata.</b> Le prove continuano nella memoria interna.</div>
 <div id="why" class="note" hidden></div>
 <div id="untared" class="note" hidden>Vaso non tarato: le percentuali sono approssimative. <a href="/vasi">Taralo</a></div>
 
@@ -98,9 +100,10 @@ footer{margin-top:36px;font-size:15px}footer a{color:var(--dim);margin-right:18p
   <h2>Prove fatte</h2>
   <div class="dim">Toccane una o più per confrontarle. Tratteggio = in frigo.</div>
   <div id="past"></div>
+  <button id="more" class="copyall" hidden>Mostra le più vecchie</button>
 </section>
 
-<footer><a href="/vasi">Tara e sonde</a><a href="/settings">Impostazioni</a><a href="/tecnica">Pagina tecnica</a></footer>
+<footer><a href="/card">Dati e microSD</a><a href="/vasi">Tara e sonde</a><a href="/settings">Impostazioni</a><a href="/tecnica">Pagina tecnica</a></footer>
 </main>
 <script>
 const $=id=>document.getElementById(id);
@@ -192,6 +195,7 @@ function render(){
   if(!many())tab=1;
   const v=tab?glass(tab):null,on=!!v&&v.attiva;
   renderTabs();$('all').hidden=!!v;$('live').hidden=!on;$('stop').hidden=!on;$('setup').hidden=$('start').hidden=!v||on;$('with').hidden=true;
+  $('noCard').hidden=now.card!==false;
   $('untared').hidden=!v||v.tarato||!!v.blocco;
   $('dough').textContent=on&&v.impasto!==null?'Impasto adesso '+it(v.impasto)+'°':'';
   if(!v)renderAll();
@@ -225,8 +229,10 @@ async function pick(id){
   renderPast();curves()}
 async function del(id){try{await api('/api/prove/una?id='+id,'DELETE');shown.delete(id);await loadPast();curves()}catch(e){say(e.message)}}
 const say=t=>{$('msg').textContent=t};
-async function loadPast(){past=await api('/api/prove');renderPast()}
-async function refresh(){now=await api('/api/vasi');render()}
+const PAGE=30;
+async function loadPast(){past=await api('/api/prove');$('more').hidden=past.length<PAGE;renderPast()}
+$('more').onclick=async()=>{try{const older=await api('/api/prove?prima='+past.at(-1).id);past.push(...older);$('more').hidden=older.length<PAGE;renderPast()}catch(e){say(e.message)}};
+async function refresh(){now=await api('/api/vasi');if(!now.ora)await api('/api/ora?ora='+Math.floor(Date.now()/1000),'POST').catch(()=>{});render()}
 async function act(fn){if(busy)return;busy=true;$('start').disabled=$('stop').disabled=true;say('Un attimo…');
   try{await fn();say('');await loadPast()}catch(e){say(e.message)}finally{busy=false;$('stop').disabled=false;if(tab&&!glass(tab).attiva)renderSetup()}}
 async function until(done){for(let i=0;i<10;i++){await new Promise(r=>setTimeout(r,700));try{await refresh()}catch(e){continue}if(done())return}throw Error('La scheda non risponde, riprova.')}

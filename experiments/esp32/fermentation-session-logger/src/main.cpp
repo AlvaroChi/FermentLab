@@ -23,6 +23,7 @@
 #include "OtaUpdater.h"
 #include "PersistentQueue.h"
 #include "Rtc.h"
+#include "SdArchive.h"
 #include "TelemetryRecord.h"
 #include "TestStore.h"
 #include "WebInterface.h"
@@ -54,12 +55,16 @@ bool rtcPresent = false;
 char deviceId[32] = {};
 bool storageReady = false;
 bool telemetryQueueReady = false;
-PersistentQueue telemetryQueue;
+PersistentQueue telemetryQueue;  // memoria interna, quando manca la card
+PersistentQueue cardQueue;
+SdArchive sdArchive;
 InfluxUploader influxUploader;
 WebInterface webInterface;
 DeviceSettings deviceSettings;
 OtaUpdater otaUpdater;
 bool wifiReconnectRequested = false;
+uint32_t wifiReconfiguredAtMs = 0;
+bool wifiJustReconfigured = false;
 bool setupApActive = false;
 uint32_t wifiOfflineSinceMs = 0;
 uint32_t wifiConnectedSinceMs = 0;
@@ -355,7 +360,7 @@ void startSetupAccessPoint() {
     Serial.print(setupApSsid);
     Serial.print(F("\",\"url\":\"http://"));
     Serial.print(WiFi.softAPIP());
-    Serial.println(F("/settings\"}"));
+    Serial.println(F("/\"}"));
   } else {
     emitEvent("error", "SETUP_AP_FAILED");
   }
@@ -374,6 +379,8 @@ void serviceConnectivity() {
 
   if (wifiReconnectRequested) {
     wifiReconnectRequested = false;
+    wifiJustReconfigured = true;
+    wifiReconfiguredAtMs = now;
     emitEvent("status", "WIFI_RECONFIGURED");
     WiFi.disconnect();
     wifiWasConnected = false;
@@ -447,7 +454,10 @@ void serviceConnectivity() {
     WiFi.disconnect();
     wifiAttemptInProgress = false;
     const bool completedCycle = selectNextWifiCredential();
-    nextWifiAttemptMs = completedCycle ? now + wifiRetryDelayMs : now;
+    nextWifiAttemptMs =
+        !completedCycle  ? now
+        : setupApActive ? now + Config::WIFI_RETRY_WITH_AP_MS
+                        : now + wifiRetryDelayMs;
     if (completedCycle) {
       wifiRetryDelayMs = std::min(wifiRetryDelayMs * 2,
                                   Config::WIFI_RETRY_MAX_MS);
@@ -456,6 +466,14 @@ void serviceConnectivity() {
   }
 
   if (static_cast<int32_t>(now - nextWifiAttemptMs) < 0) {
+    return;
+  }
+  // Con un telefono collegato alla rete della scheda non si cerca altro Wi-Fi:
+  // cadrebbe la pagina. Tranne subito dopo aver cambiato le impostazioni.
+  if (wifiJustReconfigured && now - wifiReconfiguredAtMs > 120000UL) {
+    wifiJustReconfigured = false;
+  }
+  if (setupApActive && !wifiJustReconfigured && WiFi.softAPgetStationNum() > 0) {
     return;
   }
   WiFi.mode(setupApActive ? WIFI_AP_STA : WIFI_STA);
@@ -498,13 +516,36 @@ bool formatLocalTime(time_t timestamp, char* iso, size_t isoSize,
   return true;
 }
 
-// L'archivio su InfluxDB e' facoltativo. Se non e' configurato non si accoda
-// nulla, e un NAS spento a lungo non puo' riempire la memoria della prova.
-bool telemetryWanted() {
-  return telemetryQueueReady && !safeMode &&
-         deviceSettings.anyInfluxConfigured() &&
-         LittleFS.totalBytes() - LittleFS.usedBytes() >
-             Config::STORAGE_RESERVE_BYTES;
+// InfluxDB e' facoltativo: se non e' configurato non si accoda nulla. Con la
+// card l'arretrato non ha limiti pratici; senza, si ferma prima di riempire la
+// memoria che serve alle prove.
+void queueTelemetry(const String& line) {
+  if (safeMode || !deviceSettings.anyInfluxConfigured()) return;
+  if (cardQueue.ready()) {
+    if (cardQueue.enqueue(line)) return;
+    sdArchive.failed();
+  }
+  if (!telemetryQueueReady ||
+      LittleFS.totalBytes() - LittleFS.usedBytes() <
+          Config::STORAGE_RESERVE_BYTES ||
+      !telemetryQueue.enqueue(line)) {
+    emitEvent("error", "TELEMETRY_QUEUE_WRITE_FAILED");
+  }
+}
+
+// Tiene allineato chi usa la card con la presenza della card.
+void serviceCard() {
+  sdArchive.service();
+  if (sdArchive.justMounted()) {
+    sensors.reserveSdPins();
+    testStore.setCard(&sdArchive.filesystem());
+    cardQueue.begin(sdArchive.filesystem());
+    emitEvent("status", "SD_READY");
+  } else if (!sdArchive.ready() && cardQueue.ready()) {
+    testStore.setCard(nullptr);
+    cardQueue.end();
+    emitEvent("error", "SD_LOST");
+  }
 }
 
 void measureGlass(size_t index) {
@@ -520,7 +561,10 @@ void measureGlass(size_t index) {
   const uint32_t sequence = test.sequence++;
   test.tracker.add(elapsedS / 60, reading.heightMm, reading.doughC,
                    reading.ambientC);
-  if (!testStore.saveActive(test)) emitEvent("error", "TEST_SAVE_FAILED");
+  const bool onCard = sdArchive.append(test, reading, deviceId, now);
+  if (!testStore.saveActive(test) && !onCard) {
+    emitEvent("error", "TEST_SAVE_FAILED");
+  }
 
   Serial.print(F("{\"schema\":\"fermentlab.measurement.v1\",\"type\":\"measurement\",\"session_id\":\""));
   Serial.print(test.sessionId);
@@ -538,29 +582,22 @@ void measureGlass(size_t index) {
   printJsonFloat(Serial, reading.heightMm);
   Serial.println(F("}"));
 
-  if (telemetryWanted()) {
-    // La ricetta parte con la prima misura e non allo START, dove le scritture
-    // su LittleFS facevano resettare la scheda.
-    if (sequence == 0 &&
-        !telemetryQueue.enqueue(recipeToInfluxLineProtocol(deviceId, test))) {
-      emitEvent("error", "RECIPE_QUEUE_WRITE_FAILED");
-    }
-    TelemetryRecord record;
-    record.deviceId = deviceId;
-    record.sessionId = test.sessionId;
-    record.glass = index;
-    record.sequence = sequence;
-    record.timestamp = now;
-    record.elapsedMs = elapsedS * 1000UL;
-    record.doughTemperatureC = reading.doughC;
-    record.ambientTemperatureC = reading.ambientC;
-    record.humidityPercent = reading.humidityPct;
-    record.distanceMm = reading.distanceMm;
-    record.doughHeightMm = reading.heightMm;
-    if (!telemetryQueue.enqueue(toInfluxLineProtocol(record))) {
-      emitEvent("error", "TELEMETRY_QUEUE_WRITE_FAILED");
-    }
-  }
+  // La ricetta parte con la prima misura e non allo START, dove le scritture
+  // su flash facevano resettare la scheda.
+  if (sequence == 0) queueTelemetry(recipeToInfluxLineProtocol(deviceId, test));
+  TelemetryRecord record;
+  record.deviceId = deviceId;
+  record.sessionId = test.sessionId;
+  record.glass = index;
+  record.sequence = sequence;
+  record.timestamp = now;
+  record.elapsedMs = elapsedS * 1000UL;
+  record.doughTemperatureC = reading.doughC;
+  record.ambientTemperatureC = reading.ambientC;
+  record.humidityPercent = reading.humidityPct;
+  record.distanceMm = reading.distanceMm;
+  record.doughHeightMm = reading.heightMm;
+  queueTelemetry(toInfluxLineProtocol(record));
   lastMeasurementTimestamp = now;
 }
 
@@ -624,6 +661,7 @@ void stopGlass(size_t index) {
   Serial.print(F("{\"schema\":\"fermentlab.session.v1\",\"type\":\"session_end\",\"session_id\":\""));
   Serial.print(glass.test.sessionId);
   Serial.println(F("\"}"));
+  if (glass.test.tracker.hasBaseline()) sdArchive.finish(glass.test);
   // La prova attiva si cancella solo dopo averla messa nell'archivio.
   if (!glass.test.tracker.hasBaseline() || testStore.archive(glass.test)) {
     testStore.clearActive(index);
@@ -685,6 +723,10 @@ String toText(const JsonDocument& doc) {
   return out;
 }
 
+size_t pendingTelemetry() {
+  return telemetryQueue.pendingRecords() + cardQueue.pendingRecords();
+}
+
 String webStatusJson() {
   JsonDocument doc;
   JsonObject out = doc.to<JsonObject>();
@@ -709,7 +751,8 @@ String webStatusJson() {
   out["setup_ap_active"] = setupApActive;
   out["setup_ap_ssid"] = setupApActive ? setupApSsid : "";
   out["influx_configured"] = deviceSettings.anyInfluxConfigured();
-  out["queue_records"] = telemetryQueueReady ? telemetryQueue.pendingRecords() : 0;
+  out["queue_records"] = pendingTelemetry();
+  out["sd_ready"] = sdArchive.ready();
 
   out["firmware_version"] = FirmwareInfo::VERSION;
   out["firmware_build"] = FirmwareInfo::BUILD;
@@ -799,6 +842,13 @@ void describeTest(JsonObject out, const DoughTest& test, bool withCurve) {
 String glassesJson() {
   JsonDocument doc;
   doc["versione"] = FirmwareInfo::VERSION;
+  doc["ora"] = time(nullptr) >= Config::MIN_VALID_EPOCH;
+  // null = questa scheda la card non la prevede.
+  if (sdArchive.allowed()) {
+    doc["card"] = sdArchive.ready();
+  } else {
+    doc["card"] = nullptr;
+  }
   JsonArray list = doc["vasi"].to<JsonArray>();
   for (size_t g = 0; g < sensors.count(); ++g) {
     const Glass& glass = glasses[g];
@@ -879,10 +929,10 @@ String assignProbeFromWeb(uint32_t glass, uint32_t probe) {
              : webReply(false, "Non riesco ad abbinare la sonda.");
 }
 
-String pastTestsJson() {
+String pastTestsJson(uint64_t before) {
   JsonDocument doc;
   JsonArray list = doc.to<JsonArray>();
-  testStore.forEach([&](const DoughTest& test) {
+  testStore.forEach(before, Config::PAST_TESTS_PAGE, [&](const DoughTest& test) {
     describeTest(list.add<JsonObject>(), test, false);
   });
   String out;
@@ -921,6 +971,36 @@ String saveRecipeFromWeb(uint32_t glass, const String& body) {
              : webReply(false, "Non riesco a salvare la ricetta.");
 }
 
+// Senza Internet e senza orologio l'ora la da' il telefono.
+bool setClockFromPhone(uint32_t phoneEpoch) {
+  if (time(nullptr) >= Config::MIN_VALID_EPOCH) return true;
+  if (static_cast<time_t>(phoneEpoch) < Config::MIN_VALID_EPOCH) return false;
+  const timeval now = {static_cast<time_t>(phoneEpoch), 0};
+  settimeofday(&now, nullptr);
+  rtcPresent = rtcWrite(now.tv_sec);
+  return true;
+}
+
+String clockFromWeb(uint32_t phoneEpoch) {
+  return setClockFromPhone(phoneEpoch) ? webReply(true, "Ora impostata.")
+                                       : webReply(false, "Ora non valida.");
+}
+
+String cardJson() {
+  JsonDocument doc;
+  doc["card"] = sdArchive.ready();
+  doc["liberi_mb"] = static_cast<uint32_t>(sdArchive.freeBytes() / 1048576ULL);
+  doc["da_inviare"] = pendingTelemetry();
+  doc["influx"] = deviceSettings.anyInfluxConfigured();
+  JsonArray files = doc["file"].to<JsonArray>();
+  sdArchive.forEachFile([&](const char* name, size_t bytes) {
+    JsonObject item = files.add<JsonObject>();
+    item["nome"] = String(name);
+    item["byte"] = bytes;
+  });
+  return toText(doc);
+}
+
 // mask: bit 0 = vaso 1, bit 1 = vaso 2, bit 2 = vaso 3. O partono tutti o
 // nessuno. phoneEpoch: l'ora del telefono, usata solo se la scheda non la sa.
 String startFromWeb(uint32_t mask, uint32_t phoneEpoch) {
@@ -936,13 +1016,8 @@ String startFromWeb(uint32_t mask, uint32_t phoneEpoch) {
       return webReply(false, ("Vaso " + String(g + 1) + ": " + reason).c_str());
     }
   }
-  if (time(nullptr) < Config::MIN_VALID_EPOCH) {
-    if (static_cast<time_t>(phoneEpoch) < Config::MIN_VALID_EPOCH) {
-      return webReply(false, "La scheda non sa che ore sono.");
-    }
-    const timeval now = {static_cast<time_t>(phoneEpoch), 0};
-    settimeofday(&now, nullptr);
-    rtcPresent = rtcWrite(now.tv_sec);
+  if (!setClockFromPhone(phoneEpoch)) {
+    return webReply(false, "La scheda non sa che ore sono.");
   }
   startRequested = static_cast<uint8_t>(mask);
   webRequestAtMs = millis();
@@ -959,12 +1034,9 @@ String stopFromWeb(uint32_t glass) {
 }
 
 String forceInfluxFlushFromWeb() {
-  if (!telemetryQueueReady) {
-    return F("{\"ok\":false,\"message\":\"Coda persistente non pronta.\"}");
-  }
   influxUploader.forceNextAttempt();
   String json = F("{\"ok\":true,\"message\":\"Upload forzato. La coda verrà processata appena possibile.\",\"queue_records\":");
-  json += String(telemetryQueue.pendingRecords());
+  json += String(pendingTelemetry());
   json += F("}");
   return json;
 }
@@ -1001,9 +1073,6 @@ void setup() {
   if (storageReady) {
     if (!testStore.begin(LittleFS)) emitEvent("error", "TEST_STORE_FAILED");
     telemetryQueueReady = telemetryQueue.begin(LittleFS);
-    if (telemetryQueueReady) {
-      influxUploader.begin(telemetryQueue, deviceSettings);
-    }
     emitEvent(telemetryQueueReady ? "status" : "error",
               telemetryQueueReady ? "TELEMETRY_QUEUE_READY"
                                   : "TELEMETRY_QUEUE_FAILED");
@@ -1013,6 +1082,7 @@ void setup() {
       if (glasses[g].resumeAvailable) sensors.requireGlasses(g + 1);
     }
   }
+  influxUploader.begin(telemetryQueue, cardQueue, deviceSettings);
   setenv("TZ", Config::TIMEZONE, 1);
   tzset();
 
@@ -1025,6 +1095,11 @@ void setup() {
     emitEvent("status", "TIME_FROM_RTC");
   }
 
+  // Se le sonde stanno sui pin della card (schema KiCad) vincono le sonde.
+  sdArchive.begin(sensors.probePin() < Config::SD_SCK_PIN ||
+                  sensors.probePin() > Config::SD_CS_PIN);
+  serviceCard();
+
   WebHandlers handlers;
   handlers.glasses = glassesJson;
   handlers.pastTests = pastTestsJson;
@@ -1033,6 +1108,9 @@ void setup() {
   handlers.saveRecipe = saveRecipeFromWeb;
   handlers.start = startFromWeb;
   handlers.stop = stopFromWeb;
+  handlers.setClock = clockFromWeb;
+  handlers.card = cardJson;
+  handlers.openCardFile = [](const String& name) { return sdArchive.openFile(name); };
   handlers.status = webStatusJson;
   handlers.sensors = sensorsJson;
   handlers.tare = tareFromWeb;
@@ -1067,6 +1145,7 @@ void setup() {
 void loop() {
   serviceConnectivity();
   sensors.service();
+  serviceCard();
   webInterface.tick();
 
   serviceTests();
@@ -1074,7 +1153,7 @@ void loop() {
   // Dieci minuti senza crash: i precedenti non contano piu'.
   if (crashCount > 0 && !safeMode && millis() > 600000UL) crashCount = 0;
 
-  if (telemetryQueueReady) {
+  {
     const InfluxUploadEvent uploadEvent = influxUploader.tick();
     if (uploadEvent == InfluxUploadEvent::Sent) {
       emitEvent("status", "INFLUX_BATCH_SENT");

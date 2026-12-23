@@ -19,6 +19,10 @@ constexpr size_t MAX_PROBES = 6;
 constexpr char BOARD_PROFILE[] = "ESP32_CLASSIC";
 constexpr I2cPins I2C_PINS[] = {{21, 22}};
 constexpr int PROBE_PINS[] = {27};
+constexpr int SD_SCK_PIN = -1;  // niente microSD sul primo prototipo
+constexpr int SD_MISO_PIN = -1;
+constexpr int SD_MOSI_PIN = -1;
+constexpr int SD_CS_PIN = -1;
 #if defined(FERMENTLAB_STATUS_LED_PIN)
 constexpr int8_t STATUS_LED_PIN = FERMENTLAB_STATUS_LED_PIN;
 #else
@@ -31,6 +35,10 @@ constexpr char BOARD_PROFILE[] = "WAVESHARE_ESP32_S3_ZERO";
 // li prova e usa quello dove rispondono i sensori.
 constexpr I2cPins I2C_PINS[] = {{8, 9}, {1, 2}};
 constexpr int PROBE_PINS[] = {10, 4, 11, 12, 13, 1, 2, 3};
+constexpr int SD_SCK_PIN = 4;
+constexpr int SD_MISO_PIN = 5;
+constexpr int SD_MOSI_PIN = 6;
+constexpr int SD_CS_PIN = 7;
 #if defined(FERMENTLAB_STATUS_LED_PIN)
 constexpr int8_t STATUS_LED_PIN = FERMENTLAB_STATUS_LED_PIN;
 #else
@@ -134,7 +142,12 @@ constexpr uint32_t LEGACY_FS_PARTITION_ADDRESS = 0x290000;
 constexpr char ACTIVE_TEST_FILE[] = "/prova-%u.bin";
 constexpr char RECIPE_FILE[] = "/ricetta-%u.bin";
 constexpr char PAST_TESTS_DIRECTORY[] = "/prove";
-constexpr size_t PAST_TESTS_MAX = 45;
+constexpr size_t PAST_TESTS_MAX = 45;  // solo memoria interna; la card le tiene tutte
+constexpr size_t PAST_TESTS_PAGE = 30;
+
+constexpr char CSV_DIRECTORY[] = "/misure";
+constexpr uint32_t SD_FREQUENCY_HZ = 10000000;
+constexpr uint32_t SD_RETRY_MS = 60000;
 
 constexpr uint16_t WEB_SERVER_PORT = 80;
 constexpr char WEB_HOSTNAME[] = "fermentlab";
@@ -143,7 +156,10 @@ constexpr char WEB_HOSTNAME[] = "fermentlab";
 // reachable. WPA2 needs at least 8 characters.
 constexpr char SETUP_AP_SSID_PREFIX[] = "FermentLab-Setup";
 constexpr char SETUP_AP_PASSWORD[] = "fermentlab";
-constexpr uint32_t SETUP_AP_AFTER_OFFLINE_MS = 3UL * 60UL * 1000UL;
+constexpr uint32_t SETUP_AP_AFTER_OFFLINE_MS = 60UL * 1000UL;
+// Con la rete della scheda aperta cerco casa piu' di rado: ogni tentativo la
+// disturba. Mai mentre c'e' un telefono collegato.
+constexpr uint32_t WIFI_RETRY_WITH_AP_MS = 2UL * 60UL * 1000UL;
 constexpr uint32_t SETUP_AP_CLOSE_AFTER_MS = 60UL * 1000UL;
 constexpr uint32_t WEB_SERVER_RETRY_INTERVAL_MS = 1000;
 

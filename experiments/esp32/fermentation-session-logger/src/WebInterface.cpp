@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "Config.h"
+#include "CardPage.h"
 #include "GlassesPage.h"
 #include "HomePage.h"
 #include "SettingsPage.h"
@@ -86,6 +87,7 @@ void WebInterface::configureRoutes() {
 
   page("/", HOME_HTML);
   page("/vasi", GLASSES_HTML);
+  page("/card", CARD_HTML);
   page("/settings", SETTINGS_HTML);
   page("/tecnica", TECH_HTML);
 
@@ -98,11 +100,29 @@ void WebInterface::configureRoutes() {
   });
   json("/api/ferma", HTTP_POST,
        [this]() { return handlers_.stop(numberArg("vaso")); });
-  json("/api/prove", HTTP_GET, handlers_.pastTests);
+  json("/api/ora", HTTP_POST,
+       [this]() { return handlers_.setClock(numberArg("ora")); });
+  json("/api/prove", HTTP_GET,
+       [this]() { return handlers_.pastTests(numberArg("prima")); });
   json("/api/prove/una", HTTP_GET,
        [this]() { return handlers_.pastTest(numberArg("id")); });
   json("/api/prove/una", HTTP_DELETE,
        [this]() { return handlers_.deletePastTest(numberArg("id")); });
+
+  json("/api/card", HTTP_GET, handlers_.card);
+  server_.on("/api/card/file", HTTP_GET, [this]() {
+    const String name = server_.arg("nome");
+    File file = handlers_.openCardFile(name);
+    if (!file) {
+      server_.send(404, "application/json",
+                   "{\"ok\":false,\"message\":\"File non trovato.\"}");
+      return;
+    }
+    server_.sendHeader("Cache-Control", "no-store");
+    server_.sendHeader("Content-Disposition", "attachment; filename=" + name);
+    server_.streamFile(file, "text/csv; charset=utf-8");
+    file.close();
+  });
 
   json("/api/sensori", HTTP_GET, handlers_.sensors);
   json("/api/tara", HTTP_POST,

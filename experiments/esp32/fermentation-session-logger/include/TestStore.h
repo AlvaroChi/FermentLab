@@ -39,7 +39,7 @@ struct DoughTest {
 };
 
 // Per ogni vaso la prova in corso e la ricetta preparata; poi l'archivio delle
-// prove finite. Tutto su LittleFS.
+// prove finite: sulla card tutte, nella memoria interna le ultime.
 class TestStore {
  public:
   bool begin(fs::FS& filesystem);
@@ -53,15 +53,22 @@ class TestStore {
   bool loadActive(size_t glass, DoughTest& test) const;
   void clearActive(size_t glass);
 
+  // Card presente: si legge e scrive anche li', e si ricopiano le prove finite
+  // mentre mancava. nullptr = card assente.
+  void setCard(fs::FS* card);
+
   bool archive(const DoughTest& test);
   bool load(uint64_t id, DoughTest& test) const;
   bool remove(uint64_t id);
-  // Dalla piu' recente alla piu' vecchia.
-  void forEach(const std::function<void(const DoughTest&)>& visit) const;
+  // Dalla piu' recente alla piu' vecchia, al massimo limit, precedenti a before
+  // (0 = dall'inizio).
+  void forEach(uint64_t before, size_t limit,
+               const std::function<void(const DoughTest&)>& visit) const;
 
  private:
-  std::vector<uint64_t> ids() const;
+  std::vector<uint64_t> idsOn(fs::FS* where) const;
 
   fs::FS* filesystem_ = nullptr;
+  fs::FS* card_ = nullptr;
   Recipe recipes_[Config::MAX_GLASSES];
 };

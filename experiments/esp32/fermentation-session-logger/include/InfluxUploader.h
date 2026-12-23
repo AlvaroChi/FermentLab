@@ -14,7 +14,9 @@ enum class InfluxUploadEvent : uint8_t {
 
 class InfluxUploader {
  public:
-  void begin(PersistentQueue& queue, const DeviceSettings& settings);
+  // Svuota prima la coda interna, poi quella sulla card.
+  void begin(PersistentQueue& internal, PersistentQueue& card,
+             const DeviceSettings& settings);
   InfluxUploadEvent tick();
   void forceNextAttempt();
   int lastHttpCode() const { return lastHttpCode_; }
@@ -24,7 +26,7 @@ class InfluxUploader {
   bool configurationAvailable() const;
   void scheduleFailure(uint32_t now);
 
-  PersistentQueue* queue_ = nullptr;
+  PersistentQueue* queues_[2] = {};
   const DeviceSettings* settings_ = nullptr;
   uint32_t nextAttemptMs_ = 0;
   uint32_t retryDelayMs_ = 0;

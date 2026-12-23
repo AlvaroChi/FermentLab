@@ -45,6 +45,7 @@ class GlassSensors {
   int probeOf(size_t glass) const;  // -1 se manca
   bool assignProbe(size_t glass, size_t probe);
   void keepProbeAssignment();  // fissa l'abbinamento usato finora
+  void reserveSdPins() { sdPinsInUse_ = true; }
   bool probesConfirmed() const { return saved_.probesConfirmed; }
 
   bool muxPresent() const { return muxAddress_ != 0; }
@@ -81,6 +82,7 @@ class GlassSensors {
   Glass glasses_[Config::MAX_GLASSES];
   Saved saved_ = {};
   bool muxSeen_ = false;
+  bool sdPinsInUse_ = false;
   uint8_t muxAddress_ = 0;
   int sda_ = -1;
   int scl_ = -1;

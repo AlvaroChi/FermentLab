@@ -174,42 +174,81 @@ void TestStore::clearActive(size_t glass) {
   }
 }
 
-bool TestStore::archive(const DoughTest& test) {
-  if (filesystem_ == nullptr) return false;
-  const std::vector<uint64_t> existing = ids();
-  for (size_t i = Config::PAST_TESTS_MAX - 1; i < existing.size(); ++i) {
-    remove(existing[i]);
+void TestStore::setCard(fs::FS* card) {
+  card_ = card;
+  if (card_ == nullptr) return;
+  if (!card_->exists(Config::PAST_TESTS_DIRECTORY) &&
+      !card_->mkdir(Config::PAST_TESTS_DIRECTORY)) {
+    card_ = nullptr;
+    return;
   }
+  const std::vector<uint64_t> onCard = idsOn(card_);
+  std::unique_ptr<DoughTest> test(new DoughTest);
+  for (const uint64_t id : idsOn(filesystem_)) {
+    if (std::find(onCard.begin(), onCard.end(), id) != onCard.end()) continue;
+    char path[40];
+    pastTestPath(id, path, sizeof(path));
+    if (readFile(*filesystem_, path, *test)) writeFile(*card_, path, *test);
+  }
+}
+
+bool TestStore::archive(const DoughTest& test) {
   char path[40];
+  if (filesystem_ != nullptr) {
+    // Il limite vale solo per la memoria interna: sulla card resta tutto.
+    const std::vector<uint64_t> existing = idsOn(filesystem_);
+    for (size_t i = Config::PAST_TESTS_MAX - 1; i < existing.size(); ++i) {
+      pastTestPath(existing[i], path, sizeof(path));
+      filesystem_->remove(path);
+    }
+  }
   pastTestPath(test.id(), path, sizeof(path));
-  return writeFile(*filesystem_, path, test);
+  const bool inside = filesystem_ != nullptr && writeFile(*filesystem_, path, test);
+  const bool onCard = card_ != nullptr && writeFile(*card_, path, test);
+  return inside || onCard;
 }
 
 bool TestStore::load(uint64_t id, DoughTest& test) const {
   char path[40];
   pastTestPath(id, path, sizeof(path));
-  return filesystem_ != nullptr && readFile(*filesystem_, path, test);
+  return (filesystem_ != nullptr && readFile(*filesystem_, path, test)) ||
+         (card_ != nullptr && readFile(*card_, path, test));
 }
 
 bool TestStore::remove(uint64_t id) {
   char path[40];
   pastTestPath(id, path, sizeof(path));
-  return filesystem_ != nullptr && filesystem_->exists(path) &&
-         filesystem_->remove(path);
+  bool removed = false;
+  for (fs::FS* where : {filesystem_, card_}) {
+    if (where != nullptr && where->exists(path) && where->remove(path)) {
+      removed = true;
+    }
+  }
+  return removed;
 }
 
 void TestStore::forEach(
+    uint64_t before, size_t limit,
     const std::function<void(const DoughTest&)>& visit) const {
+  std::vector<uint64_t> all = idsOn(filesystem_);
+  const std::vector<uint64_t> onCard = idsOn(card_);
+  all.insert(all.end(), onCard.begin(), onCard.end());
+  std::sort(all.begin(), all.end(), std::greater<uint64_t>());
+  all.erase(std::unique(all.begin(), all.end()), all.end());
   std::unique_ptr<DoughTest> test(new DoughTest);
-  for (const uint64_t id : ids()) {
-    if (load(id, *test)) visit(*test);
+  for (const uint64_t id : all) {
+    if (before != 0 && id >= before) continue;
+    if (limit == 0) break;
+    if (!load(id, *test)) continue;
+    visit(*test);
+    --limit;
   }
 }
 
-std::vector<uint64_t> TestStore::ids() const {
+std::vector<uint64_t> TestStore::idsOn(fs::FS* where) const {
   std::vector<uint64_t> found;
-  if (filesystem_ == nullptr) return found;
-  File directory = filesystem_->open(Config::PAST_TESTS_DIRECTORY);
+  if (where == nullptr) return found;
+  File directory = where->open(Config::PAST_TESTS_DIRECTORY);
   if (!directory || !directory.isDirectory()) return found;
   for (File entry = directory.openNextFile(); entry;
        entry = directory.openNextFile()) {

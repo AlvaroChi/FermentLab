@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <FS.h>
 #include <WebServer.h>
 
 #include <functional>
@@ -19,13 +20,17 @@ struct WebHandlers {
   std::function<String(uint32_t glass, const String& body)> saveRecipe;
   std::function<String(uint32_t mask, uint32_t phoneEpoch)> start;
   std::function<String(uint32_t glass)> stop;
-  std::function<String()> pastTests;
+  std::function<String(uint64_t before)> pastTests;
   std::function<String(uint64_t id)> pastTest;
   std::function<String(uint64_t id)> deletePastTest;
 
   std::function<String()> sensors;
   std::function<String(uint32_t glass)> tare;
   std::function<String(uint32_t glass, uint32_t probe)> assignProbe;
+
+  std::function<String(uint32_t phoneEpoch)> setClock;
+  std::function<String()> card;
+  std::function<File(const String& name)> openCardFile;
 
   std::function<String()> status;
   std::function<String()> flushQueue;

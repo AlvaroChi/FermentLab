@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <vector>
 
 #include "Config.h"
 
@@ -22,10 +21,17 @@ bool parseSegmentId(const char* rawName, uint32_t& id) {
 
 }  // namespace
 
+void PersistentQueue::end() {
+  filesystem_ = nullptr;
+  pendingRecords_ = 0;
+}
+
 bool PersistentQueue::begin(fs::FS& filesystem) {
+  pendingRecords_ = 0;
   filesystem_ = &filesystem;
   if (!filesystem_->exists(Config::TELEMETRY_QUEUE_DIRECTORY) &&
       !filesystem_->mkdir(Config::TELEMETRY_QUEUE_DIRECTORY)) {
+    end();
     return false;
   }
 
@@ -35,11 +41,12 @@ bool PersistentQueue::begin(fs::FS& filesystem) {
   // fresh segment after the highest id already present.
   File directory = filesystem_->open(Config::TELEMETRY_QUEUE_DIRECTORY);
   if (!directory || !directory.isDirectory()) {
+    end();
     return false;
   }
   bool foundSegment = false;
   uint32_t highestSegmentId = 0;
-  pendingRecords_ = 0;
+  uint32_t lowestSegmentId = UINT32_MAX;
   for (File entry = directory.openNextFile(); entry;
        entry = directory.openNextFile()) {
     uint32_t segmentId = 0;
@@ -48,11 +55,13 @@ bool PersistentQueue::begin(fs::FS& filesystem) {
     entry.close();
     if (!isSegment) continue;
     highestSegmentId = std::max(highestSegmentId, segmentId);
+    lowestSegmentId = std::min(lowestSegmentId, segmentId);
     foundSegment = true;
     pendingRecords_ += countRecordsInSegment(segmentPath(segmentId));
   }
   directory.close();
   currentSegmentId_ = foundSegment ? highestSegmentId + 1 : 0;
+  oldestSegmentId_ = foundSegment ? lowestSegmentId : 0;
   return true;
 }
 
@@ -92,32 +101,20 @@ bool PersistentQueue::enqueue(const String& lineProtocol) {
   return complete;
 }
 
-bool PersistentQueue::peekOldest(String& path, size_t& bytes) const {
+bool PersistentQueue::peekOldest(String& path, size_t& bytes) {
   if (filesystem_ == nullptr || pendingRecords_ == 0) {
     return false;
   }
-  File directory = filesystem_->open(Config::TELEMETRY_QUEUE_DIRECTORY);
-  if (!directory || !directory.isDirectory()) {
-    return false;
-  }
-  std::vector<uint32_t> ids;
-  for (File entry = directory.openNextFile(); entry;
-       entry = directory.openNextFile()) {
-    uint32_t id = 0;
-    if (!entry.isDirectory() && parseSegmentId(entry.name(), id)) {
-      ids.push_back(id);
-    }
-    entry.close();
-  }
-  directory.close();
-  // Only the oldest segment is read. A segment without a complete record (cut
-  // by a power loss) is skipped, never deleted.
-  std::sort(ids.begin(), ids.end());
-  for (const uint32_t id : ids) {
-    path = segmentPath(id);
+  // Ids only grow, so there is no need to list the directory: walk forward
+  // from the oldest one. A segment without a complete record (cut by a power
+  // loss) is skipped, never deleted.
+  for (; oldestSegmentId_ <= currentSegmentId_; ++oldestSegmentId_) {
+    path = segmentPath(oldestSegmentId_);
+    if (!filesystem_->exists(path)) continue;
     bytes = validSegmentBytes(path);
     if (bytes > 0) return true;
   }
+  oldestSegmentId_ = currentSegmentId_;
   return false;
 }
 
