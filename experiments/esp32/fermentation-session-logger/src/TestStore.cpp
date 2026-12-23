@@ -148,6 +148,11 @@ bool TestStore::saveRecipe(size_t glass, const Recipe& recipe) {
   return filesystem_ != nullptr && writeFile(*filesystem_, path, recipe);
 }
 
+void TestStore::forgetLabels(size_t glass) {
+  recipes_[glass].name[0] = '\0';
+  recipes_[glass].notes[0] = '\0';
+}
+
 bool TestStore::saveActive(const DoughTest& test) {
   char path[24];
   glassPath(Config::ACTIVE_TEST_FILE, test.glass, path, sizeof(path));

@@ -56,6 +56,7 @@ footer{margin-top:36px;font-size:15px}footer a{color:var(--dim);margin-right:18p
 <nav id="tabs" aria-label="Vasi" hidden></nav>
 
 <section id="all" hidden></section>
+<div id="why" class="note" hidden></div>
 <div id="untared" class="note" hidden>Vaso non tarato: le percentuali sono approssimative. <a href="/vasi">Taralo</a></div>
 
 <section id="live" hidden>
@@ -198,7 +199,7 @@ function render(){
     g.textContent=short(v);g.style.color='var(--v'+tab+')';$('sentence').textContent=v.frase;$('sentence').className=v.frigo?'cold':'';
     if(!armed)$('stop').textContent=many()?'Fine prova vaso '+tab:'Fine prova'}
   else renderSetup();
-  if(!busy)$('msg').textContent=v&&!on?v.riprende?'Aspetto di sapere che ore sono per riprendere la prova.':v.blocco||'':'';
+  const why=v&&!on?v.riprende?'Aspetto di sapere che ore sono per riprendere la prova.':v.blocco||'':'';$('why').textContent=why;$('why').hidden=!why;
   curves()}
 function disarm(){clearTimeout(armed);armed=0;$('stop').classList.remove('sure')}
 function go(n){if(n===tab)return;flush();disarm();tab=n;formOf=0;render();scrollTo(0,0)}

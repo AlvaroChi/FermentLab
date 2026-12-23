@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "Config.h"
+#include "GlassesPage.h"
 #include "HomePage.h"
 #include "SettingsPage.h"
 #include "TechPage.h"
@@ -84,6 +85,7 @@ void WebInterface::configureRoutes() {
   routesConfigured_ = true;
 
   page("/", HOME_HTML);
+  page("/vasi", GLASSES_HTML);
   page("/settings", SETTINGS_HTML);
   page("/tecnica", TECH_HTML);
 

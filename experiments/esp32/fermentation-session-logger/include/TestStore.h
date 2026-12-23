@@ -47,6 +47,8 @@ class TestStore {
   const Recipe& recipe(size_t glass) const { return recipes_[glass]; }
   bool saveRecipe(size_t glass, const Recipe& recipe);
 
+  void forgetLabels(size_t glass);  // nome e note valgono per una prova sola
+
   bool saveActive(const DoughTest& test);
   bool loadActive(size_t glass, DoughTest& test) const;
   void clearActive(size_t glass);

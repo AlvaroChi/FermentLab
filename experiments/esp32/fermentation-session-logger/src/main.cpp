@@ -608,6 +608,7 @@ void startGlass(size_t index, time_t now) {
   glass.test.begin(index, testStore.recipe(index), static_cast<uint32_t>(now));
   snprintf(glass.test.sessionId, sizeof(glass.test.sessionId), "%s-%s-%s-V%u",
            date, clock, deviceId, static_cast<unsigned>(index + 1));
+  testStore.forgetLabels(index);
   glass.resumeAvailable = false;
   glass.active = true;
   // Niente scritture su flash qui (vedi README, "Da non toccare").
