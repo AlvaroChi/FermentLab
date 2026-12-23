@@ -29,6 +29,22 @@ Il numero grande è la crescita rispetto alla partenza: **+100% = raddoppiato**.
 Alla fine resta un dato solo, per esempio *Raddoppiato 3 h 10 dopo il frigo*
 oppure *Massimo +60%*.
 
+## In montagna, senza rete
+
+1. Accendi. Dopo circa un minuto senza Wi-Fi conosciuti la scheda apre la sua
+   rete `FermentLab-Setup-XXXX`, password `fermentlab`.
+2. Collegati col telefono. Se avvisa che non c'è Internet, resta collegato.
+3. Apri `http://192.168.4.1`. È la stessa pagina di casa. L'ora la dà il telefono.
+
+## Tornato a casa
+
+- **Da solo:** appena trova il Wi-Fi, la scheda manda al NAS tutto l'arretrato.
+- **Senza aprire la scatola:** "Dati e microSD" → **Scarica tutto**, uno zip con
+  tutti i CSV.
+- **Ultima risorsa:** card nel PC e
+  `python tools/sd_to_influx.py E:\ --url http://IP_NAS:8086 --token TOKEN`.
+  Accetta anche lo zip. Si può rilanciare: non crea doppioni.
+
 ## Cosa conviene sapere
 
 - **Frigo:** sotto 10° è frigo, sopra 14° è fuori, se dura almeno 10 minuti.
@@ -36,13 +52,16 @@ oppure *Massimo +60%*.
   segna l'ora in cui il cambio è iniziato.
 - **Partenza:** è il punto più basso delle prime due ore, perché appena messo
   nel vaso l'impasto si allarga e cala.
-- **Corrente via o Wi-Fi assente:** la prova è salvata sulla scheda a ogni
-  misura, una ogni due minuti. Quando torna la corrente riparte da dov'era,
-  appena la scheda sa di nuovo che ore sono: dal Wi-Fi, o dall'orologio DS3231
-  se ha la batteria.
+- **La microSD è la garanzia.** Ogni misura di ogni vaso ci finisce appena presa,
+  con o senza rete, in un file CSV che si apre in Excel. Se la card manca o si
+  guasta la pagina lo dice e le prove continuano nella memoria interna; in quel
+  periodo restano curva e risultato, ma non le righe del CSV.
+- **Corrente via:** quando torna, la prova riparte da dov'era appena la scheda sa
+  che ore sono: dal Wi-Fi, dall'orologio DS3231 se ha la batteria, oppure dal
+  telefono aprendo la pagina.
 - **Un sensore che si stacca** ferma solo il suo vaso, e viene ritrovato da solo.
-- **NAS e InfluxDB sono facoltativi.** Se configurati ricevono tutte le misure.
-- La scheda tiene le ultime 45 prove.
+- **NAS e InfluxDB sono facoltativi.**
+- "Elimina" toglie la prova dalla lista, non il suo CSV dalla card.
 
 ## Cosa c'è nel repository
 
@@ -52,6 +71,6 @@ oppure *Massimo +60%*.
 | `analysis/fermentlab_analyzer` | Analisi avanzata su PC dei dati in InfluxDB. Per l'uso normale non serve |
 | `experiments/esp32/vl53l0x-characterization`, `fermentation-height-monitor` | Prove iniziali del sensore, concluse |
 | `hardware/kicad` | Schema elettrico |
-| `tools` | Registrazione via cavo USB |
+| `tools` | `sd_to_influx.py`: dalla microSD al NAS. Registrazione via cavo USB |
 
 Nel repository non vanno mai password Wi-Fi o token.

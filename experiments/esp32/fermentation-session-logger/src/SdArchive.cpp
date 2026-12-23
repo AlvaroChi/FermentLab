@@ -69,6 +69,14 @@ void SdArchive::service() {
 bool SdArchive::append(const DoughTest& test, const GlassReading& reading,
                        const char* deviceId, time_t now) {
   if (!ready_) return false;
+  if (writeRow(test, reading, deviceId, now)) return true;
+  // Card tolta e rimessa, o un contatto ballerino: un secondo tentativo subito.
+  mount();
+  return ready_ && writeRow(test, reading, deviceId, now);
+}
+
+bool SdArchive::writeRow(const DoughTest& test, const GlassReading& reading,
+                         const char* deviceId, time_t now) {
   char path[56];
   csvPath(test, path, sizeof(path));
   File file = SD.open(path, FILE_APPEND);

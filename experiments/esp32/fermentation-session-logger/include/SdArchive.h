@@ -34,6 +34,8 @@ class SdArchive {
 
  private:
   void mount();
+  bool writeRow(const DoughTest& test, const GlassReading& reading,
+                const char* deviceId, time_t now);
 
   bool allowed_ = false;
   bool ready_ = false;

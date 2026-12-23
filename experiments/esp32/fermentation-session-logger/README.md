@@ -12,6 +12,7 @@ Tre vasi con ESP32-S3-Zero:
 | Multiplexer TCA9548A | I2C della scheda |
 | Vaso 1, 2, 3: VL53L4CD + SHT31 | canale 0, 1, 2 del multiplexer |
 | Sonde DS18B20, tutte sullo stesso filo | GPIO10 (GPIO4 col cablaggio KiCad), 4,7 kOhm verso 3V3 |
+| microSD | SCK 4, MISO 5, MOSI 6, CS 7 |
 | DS3231, facoltativo | I2C della scheda, prima del multiplexer |
 | Alimentazione sensori | 3V3 e GND |
 
@@ -19,7 +20,13 @@ L'I2C può stare su SDA 8 / SCL 9 (prove al banco) o SDA 1 / SCL 2 (KiCad): la
 scheda prova entrambi e usa quello dove rispondono i sensori. Cerca da sola anche
 il filo delle sonde. Quello che ha trovato è scritto nella pagina tecnica.
 
-La microSD non è usata. La scheda resta sempre accesa: niente deep sleep.
+| Card, formato FAT32 | Contenuto |
+|---|---|
+| `/misure` | un CSV per prova e vaso |
+| `/prove` | risultati e curve per la pagina |
+| `/influx-queue` | misure non ancora mandate al NAS |
+
+La scheda resta sempre accesa: niente deep sleep.
 
 Senza multiplexer funziona il primo prototipo a un vaso, anche con VL53L0X e
 ESP32 classico (SDA 21, SCL 22, sonda 27); il menu dei vasi sparisce.
@@ -31,13 +38,13 @@ Wi-Fi o NAS assenti non fanno scattare il rosso: in frigo è normale.
 ## Wi-Fi e InfluxDB
 
 Si impostano da `http://fermentlab.local/settings` e restano nella scheda anche
-dopo gli aggiornamenti. Se non c'è una rete raggiungibile per 3 minuti la scheda
+dopo gli aggiornamenti. Se non c'è una rete raggiungibile per un minuto la scheda
 apre la rete `FermentLab-Setup-XXXX` (password `fermentlab`): collegati e apri
-`http://192.168.4.1`.
+`http://192.168.4.1/settings`.
 
 InfluxDB è facoltativo. Se è configurato, le misure aspettano in coda sulla
-scheda finché il server non risponde (circa un giorno di arretrato con tre vasi,
-quasi tre con uno); oltre quel limite si perde solo l'archivio su InfluxDB, mai la prova.
+microSD finché il server non risponde, anche per settimane. Senza card la coda sta
+nella memoria interna: circa un giorno con tre vasi, quasi tre con uno.
 
 `include/secrets.h` è un'alternativa per le build locali: vedi
 `include/secrets.example.h`. È escluso da Git.
@@ -101,6 +108,7 @@ rilascia BOOT.
 | `src/DoughTracker.cpp` | Crescita, frigo, raddoppio, frasi. **Tutte le soglie sono in cima** |
 | `include/HomePage.h` | La pagina del telefono |
 | `src/GlassSensors.cpp` | Tutti i sensori, vaso per vaso; tara e sonde |
+| `src/SdArchive.cpp`, `src/CsvLog.cpp` | microSD e formato dei CSV |
 | `src/TestStore.cpp` | Ricetta e prova in corso di ogni vaso, archivio |
 | `src/main.cpp` | Avvio e fine delle prove, Wi-Fi, ciclo di misura |
 | `include/Config.h` | Pin, calibrazione del sensore, intervallo |
@@ -118,4 +126,4 @@ Sono comportamenti nati da crash reali dello S3-Zero (agosto 2026):
 - un segmento si cancella solo dopo una risposta 2xx di InfluxDB.
 
 Dopo una modifica: riavvio, START, cinque misure, stacca la corrente a prova in
-corso, riattacca e controlla che continui, STOP.
+corso, riattacca e controlla che continui, togli e rimetti la microSD, STOP.
