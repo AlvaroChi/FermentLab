@@ -52,7 +52,7 @@ nella memoria interna: circa un giorno con tre vasi, quasi tre con uno.
 ## Aggiornamenti OTA
 
 Il logger si aggiorna da solo dalle GitHub Release di questo repository
-(pubblico, nessun token):
+(repo privato: serve un token GitHub, vedi sotto):
 
 - controlla 2 minuti dopo l'avvio e poi ogni 6 ore, **solo a sessione ferma**
   e con Wi-Fi e orologio validi;
@@ -71,6 +71,17 @@ l'interruttore dell'aggiornamento automatico.
 Le build locali hanno versione `0.0.0-dev`: l'aggiornamento automatico e'
 sospeso, cosi' una build di sviluppo caricata via USB non viene sostituita.
 Il pulsante manuale funziona comunque.
+
+### Token GitHub
+
+Con il repository privato serve un token di sola lettura. Su GitHub: **Settings →
+Developer settings → Fine-grained tokens**, solo il repository `FermentLab`,
+permesso **Contents: Read-only**. Poi va incollato in `/settings`, nel riquadro
+del firmware. Resta nella memoria della scheda e viene mandato solo a
+`api.github.com`. Quando scade, la pagina lo dice e basta metterne uno nuovo.
+
+La prima versione con il token va caricata via USB sulle schede che hanno un
+firmware precedente: quelle non sanno leggere un repository privato.
 
 ### Primo passaggio via USB
 

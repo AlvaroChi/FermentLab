@@ -3,8 +3,9 @@
 #include <Arduino.h>
 #include <time.h>
 
-// Automatic firmware update from the GitHub Releases of the public FermentLab
-// repository. No token: the release binaries contain no credentials.
+// Automatic firmware update from the GitHub Releases of FermentLab. With a
+// private repository a read-only token is needed (set in /settings, kept in
+// NVS); without one the check still works while the repository is public.
 //
 // The check never runs during a session. A new image starts in
 // "pending verify" state and is confirmed only once the logger is healthy;
@@ -14,6 +15,9 @@
 class OtaUpdater {
  public:
   void begin();
+
+  // Read-only GitHub token; empty = anonymous requests.
+  void setToken(const String& token) { token_ = token; }
 
   // Manual "check now" from the web page; runs at the next service() call.
   void requestCheck();
@@ -48,6 +52,7 @@ class OtaUpdater {
   bool pendingVerify_ = false;
   bool networkWasReady_ = false;
   uint32_t nextAutoCheckMs_ = 0;
+  String token_;
   String installMethod_;
   time_t installedAt_ = 0;
   String previousVersion_;

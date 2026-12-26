@@ -46,6 +46,9 @@ static const char SETTINGS_HTML[] PROGMEM = R"HTML(
     <div id="fwResult" class="result"></div>
     <label class="check"><input id="otaAuto" type="checkbox"> Aggiornamento automatico (ogni 6 ore, solo a sessione ferma)</label>
     <div class="muted" id="otaNote"></div>
+    <label for="ghToken">Token GitHub (sola lettura, solo per il repo FermentLab)</label>
+    <input id="ghToken" type="password" autocomplete="off">
+    <label class="check"><input id="ghClear" type="checkbox"> Cancella il token salvato</label>
     <p><button id="checkButton" class="light">Controlla aggiornamenti ora</button></p>
   </section>
 
@@ -94,10 +97,10 @@ static const char SETTINGS_HTML[] PROGMEM = R"HTML(
       row.querySelector('.ssid').value=n.ssid;row.querySelector('.pass').placeholder=n.password_set?'salvata':(n.ssid?'nessuna (rete aperta)':'');row.querySelector('.ssid').addEventListener('input',homeOptions);box.appendChild(row)});
     $('homeSsid').dataset.value=c.home_ssid;homeOptions();
     for(const p of['nas','pc']){$(p+'Url').value=c[p].url;$(p+'Org').value=c[p].org;$(p+'Bucket').value=c[p].bucket;$(p+'Token').value='';$(p+'Token').placeholder=c[p].token_set?'salvato':'non impostato'}
-    $('otaAuto').checked=c.ota_auto}
+    $('otaAuto').checked=c.ota_auto;$('ghToken').value='';$('ghClear').checked=false;$('ghToken').placeholder=c.github_token_set?'salvato':'non impostato'}
   function collect(){return{wifi:[...document.querySelectorAll('.net')].map(r=>({ssid:r.querySelector('.ssid').value.trim(),password:r.querySelector('.pass').value})),home_ssid:$('homeSsid').value,
     nas:{url:$('nasUrl').value.trim(),org:$('nasOrg').value.trim(),bucket:$('nasBucket').value.trim(),token:$('nasToken').value},
-    pc:{url:$('pcUrl').value.trim(),org:$('pcOrg').value.trim(),bucket:$('pcBucket').value.trim(),token:$('pcToken').value},ota_auto:$('otaAuto').checked}}
+    pc:{url:$('pcUrl').value.trim(),org:$('pcOrg').value.trim(),bucket:$('pcBucket').value.trim(),token:$('pcToken').value},ota_auto:$('otaAuto').checked,github_token:$('ghToken').value.trim(),clear_github_token:$('ghClear').checked}}
   async function load(){try{renderSettings(await api('/api/settings'))}catch(e){$('message').textContent='Impostazioni non leggibili: '+e.message}}
   async function poll(){try{renderFirmware(await api('/api/status',{timeoutMs:3500}))}catch(e){$('fwResult').textContent='ESP32 non raggiungibile (se si sta aggiornando, riprova tra un minuto).'}setTimeout(poll,3000)}
   $('saveButton').addEventListener('click',async()=>{const b=$('saveButton');b.disabled=true;$('message').textContent='Salvataggio...';try{const r=await api('/api/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(collect())});$('message').textContent=r.message;if(r.ok)await load()}catch(e){$('message').textContent='Salvataggio fallito: '+e.message}finally{b.disabled=false}});

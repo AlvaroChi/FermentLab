@@ -1174,6 +1174,7 @@ void loop() {
         std::begin(glasses), std::end(glasses),
         [](const Glass& glass) { return glass.resumeAvailable; });
     const bool idle = !anyActive() && !resuming && !startRequested;
+    otaUpdater.setToken(deviceSettings.githubToken());
     otaUpdater.service(networkReady, idle, deviceSettings.otaAutomatic());
   }
   updateStatusLed();

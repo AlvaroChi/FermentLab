@@ -121,6 +121,7 @@ bool DeviceSettings::load() {
   profileFromJson(doc["nas"].as<JsonObjectConst>(), nas_);
   profileFromJson(doc["pc"].as<JsonObjectConst>(), pc_);
   otaAutomatic_ = doc["ota_auto"] | true;
+  githubToken_ = doc["gh_token"] | "";
   return true;
 }
 
@@ -137,6 +138,7 @@ bool DeviceSettings::save() const {
   profileToJson(doc["nas"].to<JsonObject>(), nas_, true);
   profileToJson(doc["pc"].to<JsonObject>(), pc_, true);
   doc["ota_auto"] = otaAutomatic_;
+  doc["gh_token"] = githubToken_;
 
   String out;
   serializeJson(doc, out);
@@ -156,6 +158,7 @@ void DeviceSettings::seedFromBuild() {
   pc_ = InfluxProfile();
   homeSsid_ = "";
   otaAutomatic_ = true;
+  githubToken_ = "";
   source_ = "empty";
 
 #if FERMENTLAB_HAS_SECRETS
@@ -216,6 +219,7 @@ String DeviceSettings::toPublicJson() const {
   profileToJson(doc["nas"].to<JsonObject>(), nas_, false);
   profileToJson(doc["pc"].to<JsonObject>(), pc_, false);
   doc["ota_auto"] = otaAutomatic_;
+  doc["github_token_set"] = githubToken_.length() > 0;
   doc["source"] = source_;
   String out;
   serializeJson(doc, out);
@@ -299,6 +303,19 @@ String DeviceSettings::applyFromJson(const String& body, bool& wifiChanged) {
     }
   }
 
+  String newGithubToken = doc["github_token"] | "";
+  newGithubToken.trim();
+  if (newGithubToken.length() > MAX_FIELD_LENGTH) {
+    return reply(false, "Token GitHub troppo lungo.");
+  }
+  for (size_t i = 0; i < newGithubToken.length(); ++i) {
+    // The token ends up in an HTTP header: letters, digits and "_" only.
+    if (!isalnum(static_cast<unsigned char>(newGithubToken[i])) &&
+        newGithubToken[i] != '_') {
+      return reply(false, "Token GitHub non valido.");
+    }
+  }
+
   String newHome = doc["home_ssid"] | homeSsid_.c_str();
   newHome.trim();
 
@@ -313,6 +330,11 @@ String DeviceSettings::applyFromJson(const String& body, bool& wifiChanged) {
   nas_ = newNas;
   pc_ = newPc;
   otaAutomatic_ = doc["ota_auto"] | otaAutomatic_;
+  if (newGithubToken.length() > 0) {
+    githubToken_ = newGithubToken;
+  } else if (doc["clear_github_token"] | false) {
+    githubToken_ = "";
+  }
   source_ = "nvs";
 
   if (!save()) {

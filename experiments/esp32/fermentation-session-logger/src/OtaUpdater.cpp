@@ -253,12 +253,21 @@ bool OtaUpdater::runCheck(bool manual) {
     }
     http.addHeader("Accept", "application/vnd.github+json");
     http.addHeader("X-GitHub-Api-Version", "2022-11-28");
+    if (token_.length()) http.addHeader("Authorization", "Bearer " + token_);
     const int code = http.GET();
     if (code != 200) {
       http.end();
-      finish(false, code < 0 ? "GitHub non raggiungibile: " +
-                                   HTTPClient::errorToString(code)
-                             : "GitHub API HTTP " + String(code));
+      String why = "GitHub API HTTP " + String(code);
+      if (code < 0) {
+        why = "GitHub non raggiungibile: " + HTTPClient::errorToString(code);
+      } else if (code == 401) {
+        why = "Token GitHub scaduto o sbagliato.";
+      } else if (code == 404) {
+        why = token_.length() == 0
+                  ? "Repo privato: serve il token GitHub."
+                  : "Il token GitHub non vede il repo FermentLab.";
+      }
+      finish(false, why);
       return false;
     }
 
@@ -269,7 +278,7 @@ bool OtaUpdater::runCheck(bool manual) {
     item["prerelease"] = true;
     JsonObject asset = item["assets"].add<JsonObject>();
     asset["name"] = true;
-    asset["browser_download_url"] = true;
+    asset["url"] = true;
     asset["size"] = true;
     asset["digest"] = true;
 
@@ -302,7 +311,7 @@ bool OtaUpdater::runCheck(bool manual) {
         }
         best.tag = tag;
         best.version = tag + prefixLength;
-        best.url = file["browser_download_url"] | "";
+        best.url = file["url"] | "";
         best.size = file["size"] | 0;
         String digest = file["digest"] | "";
         best.sha256 = digest.startsWith("sha256:") ? digest.substring(7)
@@ -326,7 +335,8 @@ bool OtaUpdater::runCheck(bool manual) {
 
   emitOtaEvent("status", "OTA_DOWNLOADING", best.tag);
 
-  // 2. github.com answers 302 towards the release storage host.
+  // 2. The API answers 302 towards the release storage host. The token goes
+  //    only to api.github.com, never to the storage.
   String location;
   {
     WiFiClientSecure client;
@@ -338,16 +348,16 @@ bool OtaUpdater::runCheck(bool manual) {
       finish(false, "Download non avviato.");
       return false;
     }
+    http.addHeader("Accept", "application/octet-stream");
+    if (token_.length()) http.addHeader("Authorization", "Bearer " + token_);
     const int code = http.GET();
     if (code >= 300 && code < 400) location = http.header("Location");
     http.end();
-    if (code == 200) {
-      location = best.url;  // served directly, no redirect
-    } else if (code < 300 || code >= 400) {
+    if (code < 300 || code >= 400) {
       finish(false, "Asset HTTP " + String(code));
       return false;
     }
-    if (location != best.url && !storageHostAllowed(location)) {
+    if (!storageHostAllowed(location)) {
       finish(false, "Redirect verso host non ammesso: " + hostOf(location));
       return false;
     }

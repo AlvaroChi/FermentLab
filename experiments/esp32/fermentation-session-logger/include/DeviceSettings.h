@@ -39,6 +39,7 @@ class DeviceSettings {
   }
 
   bool otaAutomatic() const { return otaAutomatic_; }
+  const String& githubToken() const { return githubToken_; }
   const char* source() const { return source_; }
 
   // Web API. Secrets are never returned, only whether they are set.
@@ -58,5 +59,6 @@ class DeviceSettings {
   InfluxProfile nas_;
   InfluxProfile pc_;
   bool otaAutomatic_ = true;
+  String githubToken_;
   const char* source_ = "empty";
 };
